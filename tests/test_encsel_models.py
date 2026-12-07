@@ -111,6 +111,15 @@ def _grads(name: str, grad_checkpointing: bool):
     return model, logits.detach().cpu(), grads, unused, peak
 
 
+def _grad_diffs(a: dict, b: dict) -> dict:
+    """parameter name -> (relative max difference, max |a|, max |a - b|)."""
+    out = {}
+    for n in a:
+        scale, diff = float(a[n].abs().max()), float((a[n] - b[n]).abs().max())
+        out[n] = (diff / (scale + 1e-12), scale, diff)
+    return out
+
+
 def _check_training(name: str) -> None:
     model, logits, grads, unused, peak = _grads(name, False)
     assert unused == UNUSED[name], unused
@@ -126,9 +135,17 @@ def _check_training(name: str) -> None:
     gc.collect()
     torch.cuda.empty_cache()
     model2, logits2, grads2, unused2, peak2 = _grads(name, True)
-    worst = max(float((grads[n] - grads2[n]).abs().max()) / (float(grads[n].abs().max()) + 1e-12) for n in grads)
+    diffs = _grad_diffs(grads, grads2)
+    worst = max(d[0] for d in diffs.values())
     print(f"{name}: checkpointing on/off logit diff {float((logits - logits2).abs().max()):.2e}, max relative grad "
           f"diff {worst:.2e}, peak VRAM {peak:.0f} -> {peak2:.0f} MiB")
+    if worst >= 1e-2:  # say which parameters, how large their gradient is, and whether a plain rerun differs too
+        _, _, repeat, _, _ = _grads(name, False)
+        again = _grad_diffs(grads, repeat)
+        for n, (rel, scale, diff) in sorted(diffs.items(), key=lambda kv: -kv[1][0])[:5]:
+            print(f"  {n}: |grad| {scale:.2e}, on/off diff {diff:.2e} (rel {rel:.2e}), rerun without rel {again[n][0]:.2e}")
+        print(f"  parameters above 1e-2: {sum(d[0] >= 1e-2 for d in diffs.values())} of {len(diffs)}; "
+              f"rerun without checkpointing, max rel {max(d[0] for d in again.values()):.2e}")
     assert unused2 == unused and float((logits - logits2).abs().max()) < 1e-4 and worst < 1e-2
     if torch.cuda.is_available():
         assert peak2 < 0.9 * peak, "gradient checkpointing did not reduce the peak memory"
