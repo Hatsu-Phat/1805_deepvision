@@ -20,7 +20,7 @@ from ..features.extract import FRAME_INDICES
 
 LOG = logging.getLogger("deepvision.encsel")
 DRIVE = "gdrive:DeepVision"
-TRSUB = "~/deepvision_cache/aigvd_trsub"  # local copy of aigvd_trsub_c2v3c23_v1 (PROTOCOL §3b)
+TRSUB = "~/deepvision_cache/aigvd_trsub/aigvd_trsub_c2v3c23_v1"  # local copy of the PROTOCOL §3b sub-sample
 CACHE = "~/deepvision_cache/c2v3"  # read-only copies of C2 v3 datasets (2026-12-07), used when complete
 VAL_FRAC = 0.10
 
