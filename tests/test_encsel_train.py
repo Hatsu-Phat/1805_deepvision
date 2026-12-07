@@ -53,6 +53,20 @@ def test_view_indices():
     assert D.set_spec("aigvd_full_t1")[2] == 8 and D.set_spec("aigvd_full_t2")[2] == 16
 
 
+def test_cache_is_used_only_when_complete():
+    root = f"{D.DRIVE}/some_ds_v1"
+    with tempfile.TemporaryDirectory() as tmp:
+        assert D.cached_root(root, "s", tmp) == root
+        shards = Path(tmp) / "some_ds_v1" / "shards"
+        (shards / "s").mkdir(parents=True)
+        pd.DataFrame({"shard": ["s-0.tar", "s-1.tar"]}).to_csv(shards / "s_index.csv", index=False)
+        (shards / "s" / "s-0.tar").write_bytes(b"x")
+        assert D.cached_root(root, "s", tmp) == root  # one shard still missing
+        (shards / "s" / "s-1.tar").write_bytes(b"x")
+        assert D.cached_root(root, "s", tmp) == str(Path(tmp) / "some_ds_v1")
+        assert D.cached_root("/data/local", "s", tmp) == "/data/local"
+
+
 def test_flips_are_deterministic_and_per_clip():
     a, b = D.flip_flags(1000, 1, 3), D.flip_flags(1000, 1, 3)
     assert (a == b).all() and not (a == D.flip_flags(1000, 1, 4)).all()
@@ -162,6 +176,12 @@ def test_feature_shards_round_trip_and_resume():
         X, meta = E.load_features(Path(tmp), "s", "a")
         assert X.shape == (5, 3) and X[4, 0] == 4 and list(meta.key) == [r["key"] for r in rows]
         E.check_complete(Path(tmp), "s", pd.DataFrame(rows))
+        # a later pass with another encoder keeps the first one, also when the videos come in another order
+        E.write_shard(out, "x-0", rows[::-1], {"b": [np.full(2, 10 + i, np.float32) for i in range(5)][::-1]}, keys)
+        assert E.shard_done(out, "x-0", keys, ["a", "b"])
+        Xa, meta = E.load_features(Path(tmp), "s", "a")
+        Xb, _ = E.load_features(Path(tmp), "s", "b")
+        assert all(Xa[i, 0] == int(k[1:]) and Xb[i, 0] == 10 + int(k[1:]) for i, k in enumerate(meta.key))
         try:
             E.write_shard(out, "x-1", rows[:4], {"a": feats["a"][:4]}, keys)
         except RuntimeError:

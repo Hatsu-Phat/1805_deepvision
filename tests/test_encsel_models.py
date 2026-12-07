@@ -151,3 +151,11 @@ def test_dinov2_b14():
 
 def test_vit_b16():
     _check("vit_b16")
+
+
+if __name__ == "__main__":  # python tests/test_encsel_models.py vit_b16 ...   (only these encoders)
+    import sys
+
+    for encoder in sys.argv[1:]:
+        _check(encoder)
+        print("PASS", encoder)

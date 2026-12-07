@@ -118,7 +118,11 @@ def available_sets(feats: Path, rclone: str = "rclone") -> list[str]:
         source = "vif_train" if name == "vif_val" else name
         if not any((feats / source).glob("*.csv")):
             continue
-        check_complete(feats, source, set_index(source, rclone))
+        try:
+            check_complete(feats, source, set_index(source, rclone))
+        except RuntimeError as e:  # extraction still running: scored by a later call
+            LOG.warning("skip %s: %s", name, e)
+            continue
         out.append(name)
     return out
 

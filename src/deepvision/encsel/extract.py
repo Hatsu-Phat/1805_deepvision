@@ -36,6 +36,7 @@ def shard_done(out: Path, shard: str, keys: set, encoders: list[str]) -> bool:
 
 
 def write_shard(out: Path, shard: str, rows: list[dict], feats: dict[str, list[np.ndarray]], keys: set) -> None:
+    """Encoders already stored for the same videos by an earlier call are kept (rows matched by key)."""
     got = [r["key"] for r in rows]
     if len(got) != len(keys) or set(got) != keys:
         raise RuntimeError(f"{shard}: read {len(got)} videos, index lists {len(keys)}")
@@ -43,6 +44,15 @@ def write_shard(out: Path, shard: str, rows: list[dict], feats: dict[str, list[n
     for name, a in arrays.items():
         if not np.isfinite(a).all():
             raise RuntimeError(f"{shard}: NaN or Inf in {name} features")
+    old_csv, old_npz = out / f"{shard}.csv", out / f"{shard}.npz"
+    if old_csv.exists() and old_npz.exists():
+        old = pd.read_csv(old_csv, usecols=["key"])["key"].tolist()
+        if len(old) == len(keys) and set(old) == keys:
+            position = {k: i for i, k in enumerate(old)}
+            order = [position[k] for k in got]
+            with np.load(old_npz) as z:
+                arrays = {n: z[n][order] for n in z.files if n not in arrays} | arrays
+        old_csv.unlink()  # not "done" while the two files are being replaced
     tmp = out / f"{shard}.tmp.npz"
     np.savez(tmp, **arrays)
     os.replace(tmp, out / f"{shard}.npz")
@@ -163,8 +173,10 @@ def main(argv=None) -> None:
     encoders = {n: build_backbone(n).eval().to(device) for n in a.encoders}
     out = Path(a.out).expanduser()
     out.mkdir(parents=True, exist_ok=True)
-    (out / "encoders.json").write_text(json.dumps({"commit": git_commit(), "amp": "bf16",
-                                                    "encoders": {n: e.info for n, e in encoders.items()}}, indent=2))
+    card = out / "encoders.json"
+    known = json.loads(card.read_text())["encoders"] if card.exists() else {}
+    known |= {n: e.info | {"amp": "bf16", "commit": git_commit()} for n, e in encoders.items()}
+    card.write_text(json.dumps({"encoders": known}, indent=2))
     for name in a.sets:
         run_set(name, encoders, out, a.batch, device, True, a.streams, a.rclone)
         check_complete(out, name, set_index(name, a.rclone))

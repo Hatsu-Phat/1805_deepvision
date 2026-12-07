@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import os
 import time
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -20,6 +21,7 @@ from ..features.extract import FRAME_INDICES
 LOG = logging.getLogger("deepvision.encsel")
 DRIVE = "gdrive:DeepVision"
 TRSUB = "~/deepvision_cache/aigvd_trsub"  # local copy of aigvd_trsub_c2v3c23_v1 (PROTOCOL §3b)
+CACHE = "~/deepvision_cache/c2v3"  # read-only copies of C2 v3 datasets (2026-12-07), used when complete
 VAL_FRAC = 0.10
 
 # name -> (root, split, frames per stored clip)
@@ -43,14 +45,31 @@ def view_indices(clip_frames: int) -> list[int]:
     raise ValueError(f"unknown clip length {clip_frames}")
 
 
+def cached_root(root: str, split: str, cache: str = CACHE) -> str:
+    """The read-only local copy <cache>/<dataset> of a Drive dataset when it holds the split's index and every shard
+    the index lists (a copy still running does not count); otherwise `root` itself."""
+    if not root.startswith(f"{DRIVE}/"):
+        return root
+    local = Path(os.path.expanduser(cache)) / root.rsplit("/", 1)[-1]
+    index = local / "shards" / f"{split}_index.csv"
+    if not index.is_file():
+        return root
+    shards = pd.read_csv(index, usecols=["shard"])["shard"].unique()
+    if not all((local / "shards" / split / s).is_file() for s in shards):
+        return root
+    return str(local)
+
+
 def set_spec(name: str) -> tuple[str, str, int]:
     root, split, frames = SETS[name]
+    root = cached_root(root, split)
     return (root if is_remote(root) else os.path.expanduser(root)), split, frames
 
 
 def set_index(name: str, rclone: str = "rclone") -> pd.DataFrame:
     root, split, frames = set_spec(name)
     index = read_index(root, split, rclone)
+    LOG.info("%s: %d videos from %s", name, len(index), root)
     if index["key"].duplicated().any():
         raise RuntimeError(f"{name}: duplicate keys in the index")
     if "n_frames" in index and int(index["n_frames"].max()) != frames:
