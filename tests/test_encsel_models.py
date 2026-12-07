@@ -135,7 +135,14 @@ def _check_training(name: str) -> None:
     gc.collect()
     torch.cuda.empty_cache()
     model2, logits2, grads2, unused2, peak2 = _grads(name, True)
-    diffs = _grad_diffs(grads, grads2)
+    # The key bias adds the same amount to all attention scores of one query, so softmax ignores it and its gradient is
+    # zero in exact arithmetic: what is left is rounding noise, which a relative comparison cannot judge. Require it to
+    # stay at noise level and compare every other parameter.
+    key_bias = {n for n in grads if n.endswith((".key.bias", ".k_proj.bias"))}
+    noise = max((float(g[n].abs().max()) for n in key_bias for g in (grads, grads2)), default=0.0)
+    print(f"{name}: {len(key_bias)} key-bias parameters, largest |grad| {noise:.2e}")
+    assert noise < 1e-6, noise
+    diffs = _grad_diffs({n: g for n, g in grads.items() if n not in key_bias}, grads2)
     worst = max(d[0] for d in diffs.values())
     print(f"{name}: checkpointing on/off logit diff {float((logits - logits2).abs().max()):.2e}, max relative grad "
           f"diff {worst:.2e}, peak VRAM {peak:.0f} -> {peak2:.0f} MiB")
