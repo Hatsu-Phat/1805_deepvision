@@ -175,7 +175,13 @@ def test_feature_shards_round_trip_and_resume():
         assert not E.shard_done(out, "x-0", keys | {"k9"}, ["a"])
         X, meta = E.load_features(Path(tmp), "s", "a")
         assert X.shape == (5, 3) and X[4, 0] == 4 and list(meta.key) == [r["key"] for r in rows]
-        E.check_complete(Path(tmp), "s", pd.DataFrame(rows))
+        E.check_complete(Path(tmp), "s", pd.DataFrame(rows), ("a",))
+        try:  # a set extracted for another encoder only is not complete for this one
+            E.check_complete(Path(tmp), "s", pd.DataFrame(rows), ("b",))
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("missing encoder features were accepted")
         # a later pass with another encoder keeps the first one, also when the videos come in another order
         E.write_shard(out, "x-0", rows[::-1], {"b": [np.full(2, 10 + i, np.float32) for i in range(5)][::-1]}, keys)
         assert E.shard_done(out, "x-0", keys, ["a", "b"])

@@ -141,9 +141,15 @@ def load_features(out_root: Path, name: str, encoder: str) -> tuple[np.ndarray, 
     return np.concatenate(X), pd.concat(meta, ignore_index=True)
 
 
-def check_complete(out_root: Path, name: str, index: pd.DataFrame) -> None:
+def check_complete(out_root: Path, name: str, index: pd.DataFrame, encoders: tuple[str, ...] = ()) -> None:
+    """Every video of the index has features, from every encoder named."""
     got = set()
     for csv in sorted((out_root / name).glob("*.csv")):
+        if encoders:
+            with np.load(csv.with_suffix(".npz")) as z:
+                lacking = set(encoders) - set(z.files)
+            if lacking:
+                raise RuntimeError(f"{name}/{csv.stem}: no features of {sorted(lacking)}")
         got |= set(pd.read_csv(csv, usecols=["key"])["key"])
     if got != set(index["key"]):
         raise RuntimeError(f"{name}: features for {len(got)} videos, index lists {len(index)}")
@@ -179,7 +185,7 @@ def main(argv=None) -> None:
     card.write_text(json.dumps({"encoders": known}, indent=2))
     for name in a.sets:
         run_set(name, encoders, out, a.batch, device, True, a.streams, a.rclone)
-        check_complete(out, name, set_index(name, a.rclone))
+        check_complete(out, name, set_index(name, a.rclone), tuple(a.encoders))
         LOG.info("%s complete; max VRAM %.0f MiB", name, torch.cuda.max_memory_allocated() / 2**20)
 
 

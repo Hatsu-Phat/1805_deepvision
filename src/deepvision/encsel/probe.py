@@ -111,15 +111,15 @@ def eval_features(feats: Path, name: str, encoder: str):
     return load_features(feats, name, encoder)
 
 
-def available_sets(feats: Path, rclone: str = "rclone") -> list[str]:
-    """Evaluation sets whose features are complete."""
+def available_sets(feats: Path, encoder: str, rclone: str = "rclone") -> list[str]:
+    """Evaluation sets whose features of this encoder are complete."""
     out = []
     for name in EVAL_SETS:
         source = "vif_train" if name == "vif_val" else name
         if not any((feats / source).glob("*.csv")):
             continue
         try:
-            check_complete(feats, source, set_index(source, rclone))
+            check_complete(feats, source, set_index(source, rclone), (encoder,))
         except RuntimeError as e:  # extraction still running: scored by a later call
             LOG.warning("skip %s: %s", name, e)
             continue
@@ -183,9 +183,9 @@ def main(argv=None) -> None:
 
     device = setup_device(a.gpu_fraction)
     feats, runs = Path(a.features).expanduser(), Path(a.runs).expanduser()
-    sets = available_sets(feats, a.rclone)
-    LOG.info("evaluation sets with complete features: %s", sets)
     for encoder in a.encoders:
+        sets = available_sets(feats, encoder, a.rclone)
+        LOG.info("%s: evaluation sets with complete features: %s", encoder, sets)
         for kind in a.heads:
             for seed in a.seeds:
                 run_probe(a.train_on, encoder, kind, seed, feats, runs, sets, device, n_boot=a.boot)
