@@ -1,10 +1,12 @@
 """Step 2 / 3: full fine-tuning, one recipe for the four encoders (PROTOCOL §7.3).
 
     AdamW lr 1e-5 (pretrained weights) / 1e-3 (new head), weight decay 0.05 on every parameter, betas (0.9, 0.999)
-    linear warm-up for 1 epoch, then cosine to 0 over max_epochs
-    batch 16 videos x 8 frames, bf16 autocast, gradient checkpointing, no gradient clipping
+    linear warm-up for 1 epoch, then cosine down to 1 % of the peak lr at max_epochs (60); extended epochs (§3b) stay
+    at that floor, the schedule never restarts
+    batch 16 videos x 8 frames, bf16 autocast, gradient checkpointing, no gradient clipping (the gradient norm is logged;
+    a non-finite loss or gradient stops the run and leaves <run>/NONFINITE)
     augmentation: horizontal flip of a whole clip with p = 0.5, nothing else
-    loss: BCE with pos_weight = reals / fakes of the training videos (≈ 1 on ViF)
+    loss: BCE; pos_weight = reals / fakes of the training videos on ViF (≈ 1), none on AIGVD (§3b: no rebalancing)
     epochs: max 60, min 10, stop after 5 epochs without a gain of validation AUROC, +50 % if still gaining (§3b)
     checkpoint: the epoch with the best validation AUROC of the training set (ViF: 10 % name-hash split)
 
@@ -37,7 +39,7 @@ from .models import EncoderClassifier, build_backbone, count_params, hflip_where
 
 LOG = logging.getLogger("deepvision")  # the logger prepare_run writes to train.log
 CFG = {"batch": 16, "lr_backbone": 1e-5, "lr_head": 1e-3, "weight_decay": 0.05, "warmup_epochs": 1,
-       "max_epochs": 60, "min_epochs": 10, "patience": 5, "flip": 0.5, "amp": "bf16", "grad_checkpointing": True}
+       "max_epochs": 60, "min_epochs": 10, "patience": 5, "flip": 0.5, "amp": "bf16", "grad_checkpointing": True, "lr_floor": 0.01, "pos_weight": True}
 
 
 def decode(clips: list, device) -> torch.Tensor:
@@ -50,8 +52,30 @@ def autocast(device, cfg: dict):
     return torch.autocast(device.type, dtype=torch.bfloat16, enabled=cfg["amp"] == "bf16")
 
 
-def lr_factor(step: int, steps_per_epoch: int, max_epochs: int, warmup_epochs: int) -> float:
-    return cosine_schedule(steps_per_epoch * max_epochs, steps_per_epoch * warmup_epochs)(step)
+class NonFiniteError(RuntimeError):
+    """The loss or the gradient became NaN or Inf."""
+
+
+def lr_factor(step: int, steps_per_epoch: int, max_epochs: int, warmup_epochs: int,
+              floor: float = CFG["lr_floor"]) -> float:
+    """Share of the peak lr; stays at `floor` after steps_per_epoch * max_epochs."""
+    return cosine_schedule(steps_per_epoch * max_epochs, steps_per_epoch * warmup_epochs, floor)(step)
+
+
+def memory_mib() -> dict:
+    """Resident memory of this process (now, peak) and anonymous memory of the container; {} where unavailable."""
+    out = {}
+    try:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            key, _, value = line.partition(":")
+            if key in ("VmRSS", "VmHWM"):
+                out["rss_mib" if key == "VmRSS" else "rss_peak_mib"] = int(value.split()[0]) // 1024
+        for line in Path("/sys/fs/cgroup/memory.stat").read_text().splitlines():
+            if line.startswith("anon "):
+                out["cgroup_anon_mib"] = int(line.split()[1]) // 2**20
+    except OSError:
+        pass
+    return out
 
 
 def make_optimizer(model: EncoderClassifier, cfg: dict) -> torch.optim.Optimizer:
@@ -80,15 +104,16 @@ def predict(model, frames: list, device, cfg: dict, batch: int = 32, decode_fn=d
 
 
 def train_epoch(model, opt, data, cfg: dict, seed: int, epoch: int, step: int, max_epochs: int, pos_weight: float,
-                device, decode_fn=decode, max_steps: int | None = None) -> tuple[float, int]:
-    """One pass over the training videos; returns (mean loss, global step after it)."""
+                device, decode_fn=decode, max_steps: int | None = None, stats: dict | None = None) -> tuple[float, int]:
+    """One pass over the training videos; returns (mean loss, global step after it). max_epochs is the length of
+    the lr schedule; `stats` receives the mean and max gradient norm."""
     spe = math.ceil(len(data) / cfg["batch"])
     weight = torch.tensor(pos_weight, device=device)
     model.train()
-    total, seen, done = 0.0, 0, 0
+    total, seen, done, norms = 0.0, 0, 0, []
     t0 = time.time()
     for clips, labels, flips in data.epoch(cfg["batch"], seed, epoch, cfg["flip"]):
-        factor = lr_factor(step, spe, max_epochs, cfg["warmup_epochs"])
+        factor = lr_factor(step, spe, max_epochs, cfg["warmup_epochs"], cfg["lr_floor"])
         for g in opt.param_groups:
             g["lr"] = g["base_lr"] * factor
         x = hflip_where(decode_fn(clips, device), flips)
@@ -97,19 +122,26 @@ def train_epoch(model, opt, data, cfg: dict, seed: int, epoch: int, step: int, m
             logits = model(x)
         loss = torch.nn.functional.binary_cross_entropy_with_logits(logits.float(), y, pos_weight=weight)
         if not torch.isfinite(loss):
-            raise RuntimeError(f"epoch {epoch}, step {step}: loss is not finite")
+            raise NonFiniteError(f"epoch {epoch}, step {step}: loss is not finite")
         opt.zero_grad(set_to_none=True)
         loss.backward()
+        norm = float(torch.nn.utils.get_total_norm([p.grad for p in model.parameters() if p.grad is not None]))
+        if not math.isfinite(norm):
+            raise NonFiniteError(f"epoch {epoch}, step {step}: gradient norm is not finite")
+        norms.append(norm)
         opt.step()
         step += 1
         done += 1
         total += float(loss.detach()) * len(y)
         seen += len(y)
         if done % 100 == 0:
-            LOG.info("epoch %d: %d/%d steps, loss %.4f, %.1f video/s", epoch, done, spe, total / seen,
+            LOG.info("epoch %d: %d/%d steps, loss %.4f, grad norm %.3g (max %.3g, last 100), %.1f video/s", epoch,
+                     done, spe, total / seen, float(np.mean(norms[-100:])), max(norms[-100:]),
                      seen / (time.time() - t0))
         if max_steps and done >= max_steps:
             break
+    if stats is not None and norms:
+        stats.update(grad_norm_mean=float(np.mean(norms)), grad_norm_max=float(max(norms)))
     return total / max(seen, 1), step
 
 
@@ -118,11 +150,12 @@ def fit(model, data, val_meta: pd.DataFrame, val_frames: list, cfg: dict, seed: 
     """Train until PROTOCOL §3b stops; resumes from ckpt/last.pt. stop_after_epoch ends early (tests)."""
     model.to(device)
     opt = make_optimizer(model, cfg)
-    pos_weight = pos_weight_of(data.labels)
+    ratio = pos_weight_of(data.labels)  # also refuses one-class data
+    pos_weight = ratio if cfg["pos_weight"] else 1.0
     last, best_path = run_dir / "ckpt" / "last.pt", run_dir / "ckpt" / "best.pt"
     progress = {"epoch": 0, "step": 0, "best": None, "best_epoch": 0, "max_epochs": cfg["max_epochs"], "stopped": False}
     if last.exists():
-        saved = torch.load(last, map_location="cpu", weights_only=False)
+        saved = torch.load(last, map_location="cpu", weights_only=False, mmap=True)  # file-backed: little RAM
         model.load_state_dict(saved["model"])
         opt.load_state_dict(saved["optimizer"])
         progress = saved["progress"]
@@ -131,15 +164,15 @@ def fit(model, data, val_meta: pd.DataFrame, val_frames: list, cfg: dict, seed: 
     val_y = val_meta["label"].to_numpy()
     while not progress["stopped"]:
         epoch = progress["epoch"] + 1
-        t0 = time.time()
-        loss, progress["step"] = train_epoch(model, opt, data, cfg, seed, epoch, progress["step"],
-                                             progress["max_epochs"], pos_weight, device, decode_fn)
+        t0, stats = time.time(), {}
+        loss, progress["step"] = train_epoch(model, opt, data, cfg, seed, epoch, progress["step"], cfg["max_epochs"],
+                                             pos_weight, device, decode_fn, stats=stats)
         t_train = time.time() - t0
         scores = predict(model, val_frames, device, cfg, decode_fn=decode_fn)
         score = auroc(val_y, scores)
         record = {"epoch": epoch, "loss": loss, "val_auroc": score,
                   "val_mauroc": mauroc(val_meta[["generator", "label"]].assign(score=scores)),
-                  "lr_backbone": opt.param_groups[0]["lr"], "train_seconds": round(t_train, 1),
+                  "lr_backbone": opt.param_groups[0]["lr"], **stats, **memory_mib(), "train_seconds": round(t_train, 1),
                   "val_seconds": round(time.time() - t0 - t_train, 1)}
         if progress["best"] is None or score > progress["best"]:
             progress["best"], progress["best_epoch"] = score, epoch
@@ -170,6 +203,9 @@ def run_one(train_on: str, encoder: str, seed: int, data, val_meta, val_frames, 
     if (run_dir / "final.json").exists():
         LOG.info("%s already finished", run_id)
         return json.loads((run_dir / "final.json").read_text(encoding="utf-8"))
+    if (run_dir / "NONFINITE").exists():
+        raise NonFiniteError(f"{run_id} stopped on a non-finite value; remove {run_dir / 'NONFINITE'} to retry")
+    cfg = cfg | {"pos_weight": cfg["pos_weight"] and train_on == "vif"}
     full = {"runs_root": str(runs), "stage": "ft", "train_on": train_on, "encoder": encoder, "seed": seed,
             "train": cfg}
     run_dir, _ = prepare_run(full, run_id, resume=(run_dir / "config.yaml").exists())
@@ -177,8 +213,12 @@ def run_one(train_on: str, encoder: str, seed: int, data, val_meta, val_frames, 
         torch.cuda.reset_peak_memory_stats()
     model = build_model(encoder, seed, cfg["grad_checkpointing"])
     t0 = time.time()
-    progress = fit(model, data, val_meta, val_frames, cfg, seed, run_dir, device)
-    best = torch.load(run_dir / "ckpt" / "best.pt", map_location="cpu", weights_only=False)
+    try:
+        progress = fit(model, data, val_meta, val_frames, cfg, seed, run_dir, device)
+    except NonFiniteError as e:
+        (run_dir / "NONFINITE").write_text(str(e), encoding="utf-8")
+        raise
+    best = torch.load(run_dir / "ckpt" / "best.pt", map_location="cpu", weights_only=False, mmap=True)
     model.load_state_dict(best["model"])
     scores = predict(model, val_frames, device, cfg)
     val_name = "vif_val" if train_on == "vif" else "aigvd_val"
@@ -186,7 +226,7 @@ def run_one(train_on: str, encoder: str, seed: int, data, val_meta, val_frames, 
     df.to_csv(run_dir / f"predictions_{val_name}.csv", index=False)
     final = {"run": run_id, "stage": "ft", "train_on": train_on, "encoder": encoder, "seed": seed, "config": cfg,
              "backbone": model.backbone.info, "params": count_params(model), "train_videos": len(data),
-             "pos_weight": pos_weight_of(data.labels), "val_videos": len(val_meta), "val_set": val_name,
+             "pos_weight": pos_weight_of(data.labels) if cfg["pos_weight"] else 1.0, "val_videos": len(val_meta), "val_set": val_name,
              "best_epoch": progress["best_epoch"], "epochs": progress["epoch"], "max_epochs": progress["max_epochs"],
              "val_auroc": progress["best"], "val_auroc_reload": auroc(df["label"], df["score"]),
              "val_mauroc": mauroc(df), "threshold": bacc_threshold(df["label"], df["score"]),

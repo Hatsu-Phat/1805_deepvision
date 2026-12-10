@@ -103,3 +103,16 @@ if __name__ == "__main__":
         if name.startswith("test_"):
             fn()
             print("PASS", name)
+
+
+def test_top_two_prefers_the_cheaper_encoder_within_the_tie_margin():
+    def sel(scores: dict, complete: bool = True):
+        return pd.DataFrame({"encoder": list(scores), "score": list(scores.values()), "complete": complete})
+
+    assert R.top_two(sel({"dinov2_b14": 0.903, "clip_b16": 0.900, "vit_b16": 0.860, "xclip_b16": 0.850})) == [
+        "clip_b16", "dinov2_b14"]
+    assert R.top_two(sel({"dinov2_b14": 0.910, "xclip_b16": 0.880, "clip_b16": 0.860, "vit_b16": 0.859})) == [
+        "dinov2_b14", "xclip_b16"]
+    assert R.top_two(sel({"clip_b16": 0.9, "vit_b16": 0.9, "xclip_b16": 0.5, "dinov2_b14": 0.5})) == [
+        "vit_b16", "clip_b16"]  # same GMACs: lower ms/clip first
+    assert R.top_two(sel({"clip_b16": 0.9, "vit_b16": 0.8}, complete=False)) == []

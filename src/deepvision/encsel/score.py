@@ -129,7 +129,8 @@ def model_batch_fn(run_dirs: dict[str, Path], device, cfg: dict):
                 continue
             final = json.loads((run_dirs[run] / "final.json").read_text(encoding="utf-8"))
             model = EncoderClassifier(build_backbone(final["encoder"]))
-            state = torch.load(run_dirs[run] / "ckpt" / "best.pt", map_location="cpu", weights_only=False)
+            state = torch.load(run_dirs[run] / "ckpt" / "best.pt", map_location="cpu", weights_only=False,
+                               mmap=True)
             model.load_state_dict(state["model"])
             loaded[run] = model.eval().to(device)
 

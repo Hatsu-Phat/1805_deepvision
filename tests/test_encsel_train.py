@@ -3,6 +3,7 @@ Run on the server:  flock ~/deepvision_runs/.gpu.lock env PYTHONPATH=src python 
 """
 from __future__ import annotations
 
+import json
 import tempfile
 from pathlib import Path
 
@@ -93,8 +94,38 @@ def test_learning_rate_schedule():
     spe, cap = 10, 6
     f = [F.lr_factor(s, spe, cap, 1) for s in range(spe * cap + 1)]
     assert abs(f[0] - 0.1) < 1e-12 and abs(f[9] - 1.0) < 1e-12 and abs(f[10] - 1.0) < 1e-12
-    assert abs(f[35] - 0.5) < 1e-12 and f[-1] < 1e-12
+    assert abs(f[35] - 0.505) < 1e-12 and abs(f[-1] - 0.01) < 1e-12  # floor: 1 % of the peak
     assert all(a >= b - 1e-12 for a, b in zip(f[10:], f[11:]))
+    assert F.lr_factor(spe * cap + 25, spe, cap, 1) == f[-1]  # extended epochs: no restart
+
+
+def test_extended_run_keeps_the_lr_floor_and_logs_norms():
+    meta, frames = toy_data(48)
+    data = D.RamData(meta.iloc[:32], frames[:32])
+    cfg = _cfg() | {"max_epochs": 2, "min_epochs": 2, "patience": 3}
+    with tempfile.TemporaryDirectory() as tmp:
+        p = F.fit(toy_model(), data, meta.iloc[32:].reset_index(drop=True), frames[32:], cfg, 0, Path(tmp), CPU,
+                  decode_fn=toy_decode)
+        records = [json.loads(line) for line in (Path(tmp) / "metrics.jsonl").read_text().splitlines()]
+    assert p["max_epochs"] > 2 and len(records) > 2
+    lrs = [r["lr_backbone"] for r in records]
+    assert all(a >= b for a, b in zip(lrs, lrs[1:])) and abs(lrs[-1] - 0.01 * cfg["lr_backbone"]) < 1e-12
+    assert all(r["grad_norm_max"] >= r["grad_norm_mean"] > 0 for r in records)
+
+
+def test_non_finite_gradient_stops_before_the_update():
+    meta, frames = toy_data(16)
+    model = toy_model()
+    model.backbone.proj.weight.register_hook(lambda g: g * float("inf"))
+    before = model.backbone.proj.weight.detach().clone()
+    opt = F.make_optimizer(model, _cfg())
+    try:
+        F.train_epoch(model, opt, D.RamData(meta, frames), _cfg(), 0, 1, 0, 4, 1.0, CPU, decode_fn=toy_decode)
+    except F.NonFiniteError:
+        pass
+    else:
+        raise AssertionError("a non-finite gradient was accepted")
+    assert torch.equal(before, model.backbone.proj.weight)
 
 
 def test_param_groups_and_freezing():

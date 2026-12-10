@@ -66,6 +66,27 @@ def best_head(sel: pd.DataFrame) -> pd.DataFrame:
     return sel.drop_duplicates("encoder").reset_index(drop=True)
 
 
+# GMACs/clip and ms/clip of R0 (encoder_select.md §R0.4), the registered cost order for ties
+COST_R0 = {"clip_b16": (140.5, 10.95), "vit_b16": (140.5, 8.96), "xclip_b16": (141.1, 11.64),
+           "dinov2_b14": (185.3, 13.51)}
+
+
+def top_two(sel: pd.DataFrame, tie: float = 0.005) -> list[str]:
+    """Encoders for step 3, registered before step 2: by the FT selection score (mean of ViF-val and AIGVD-val
+    mAUROC, seeds averaged); among scores less than `tie` below the best remaining one, the cheaper encoder
+    (GMACs, then ms/clip) is taken first. [] while any direction is missing."""
+    if len(sel) < 2 or not sel["complete"].all():
+        return []
+    left = dict(zip(sel["encoder"], sel["score"]))
+    picks = []
+    while len(picks) < 2:
+        best = max(left.values())
+        pick = min((e for e, s in left.items() if best - s < tie), key=COST_R0.__getitem__)
+        picks.append(pick)
+        del left[pick]
+    return picks
+
+
 def test_table(runs: list[dict]) -> pd.DataFrame:
     """Mean and std over seeds of the test metrics, per train set x encoder x head x set."""
     rows = []
@@ -110,6 +131,9 @@ def main(argv=None) -> None:
     sel = selection(val_table(runs), a.stage)
     tables = {"selection": sel, "selection_best_head": best_head(sel), "test": test_table(runs),
               "gate": gate_table(runs)}
+    if a.stage == "ft":
+        done = len(runs) == 12 and (val_table(runs).groupby(["encoder", "set"]).size() == 3).all()
+        print("top-2 for step 3:", top_two(tables["selection_best_head"]) if done else "not yet (12 scored runs needed)")
     for name, t in tables.items():
         print(f"\n== {a.stage} {name} ({len(runs)} runs)")
         print(t.to_string(index=False, float_format=lambda v: f"{v:.4f}"))
