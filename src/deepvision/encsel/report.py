@@ -132,8 +132,10 @@ def main(argv=None) -> None:
     tables = {"selection": sel, "selection_best_head": best_head(sel), "test": test_table(runs),
               "gate": gate_table(runs)}
     if a.stage == "ft":
-        done = len(runs) == 12 and (val_table(runs).groupby(["encoder", "set"]).size() == 3).all()
-        print("top-2 for step 3:", top_two(tables["selection_best_head"]) if done else "not yet (12 scored runs needed)")
+        vif = [r for r in runs if r["train_on"] == "vif"]  # step-3 runs do not enter the rule
+        done = len(vif) == 12 and (val_table(vif).groupby(["encoder", "set"]).size() == 3).all()
+        print("top-2 for step 3:", top_two(best_head(selection(val_table(vif), a.stage))) if done else
+              "not yet (12 scored runs needed)")
     for name, t in tables.items():
         print(f"\n== {a.stage} {name} ({len(runs)} runs)")
         print(t.to_string(index=False, float_format=lambda v: f"{v:.4f}"))

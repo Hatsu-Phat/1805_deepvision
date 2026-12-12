@@ -6,6 +6,8 @@
     --stages epoch    one real ViF epoch + validation: seconds, video/s, peak VRAM (weights are thrown away)
     --stages cost     parameters, GMACs per clip, ms per clip, peak VRAM of inference
 
+--train-on aigvd writes the step-3 record (config, data, epoch) to r0_step3_<encoder>.json / r0_step3_data.json.
+
     flock ~/deepvision_runs/.gpu.lock python -m deepvision.encsel.r0 --stages config data smoke epoch cost
 Output: <out>/r0_<encoder>.json (stages merge) and r0_data.json.
 """
@@ -27,10 +29,10 @@ from torch import nn
 
 from ..train.run import git_commit, set_seed, setup_device
 from . import ENCODERS
-from .data import RamData, SETS, set_index
-from .finetune import CFG, autocast, build_model, decode, load_training, lr_factor, make_optimizer, pos_weight_of, \
-    predict, train_epoch
-from .metrics import auroc, dump_json
+from .data import RamData, SETS, StreamData, set_index
+from .finetune import CFG, autocast, build_model, decode, load_training, lr_factor, make_optimizer, memory_mib, \
+    pos_weight_of, predict, train_epoch
+from .metrics import auroc, dump_json, mauroc
 from .models import count_params
 
 LOG = logging.getLogger("deepvision")
@@ -83,7 +85,7 @@ def checkpointing_state(module: nn.Module) -> dict:
             "examples": flags[:3]}
 
 
-def stage_config(encoder: str, device, n_train: int) -> dict:
+def stage_config(encoder: str, device, n_train: int, cfg: dict = CFG) -> dict:
     model = build_model(encoder, 0, CFG["grad_checkpointing"]).to(device)
     opt = make_optimizer(model, CFG)
     spe = math.ceil(n_train / CFG["batch"])
@@ -110,7 +112,7 @@ def stage_config(encoder: str, device, n_train: int) -> dict:
                           for g in opt.param_groups],
             "unused_params": unused, "zero_grad_params": zero, "regularizers": regularizers(model.backbone),
             "attention": attention_implementation(model.backbone), "checkpointing": checkpointing_state(model.backbone),
-            "steps_per_epoch": spe, "lr_at_step [backbone, head]": schedule, "recipe": CFG}
+            "steps_per_epoch": spe, "lr_at_step [backbone, head]": schedule, "recipe": cfg}
 
 
 def stage_data(data, val_meta, rclone: str) -> dict:
@@ -132,6 +134,42 @@ def stage_data(data, val_meta, rclone: str) -> dict:
             out[name] = {"videos": len(idx), "real": int((idx.label == 0).sum()), "fake": int((idx.label == 1).sum())}
         except Exception as e:  # not delivered yet
             out[name] = f"not available ({type(e).__name__})"
+    out["sets"] = {k: list(v) for k, v in SETS.items()}
+    return out
+
+
+def pairs(meta) -> set:
+    return set(zip(meta.generator, meta.video_id.astype(str)))
+
+
+def batch_digest(data, batch: int, n: int) -> list[tuple]:
+    """(labels, size of the first JPEG of each clip) of the first n batches of epoch 1."""
+    out = []
+    for clips, labels, _ in data.epoch(batch, 0, 1):
+        out.append((tuple(int(v) for v in labels), tuple(len(c[0]) for c in clips)))
+        if len(out) == n:
+            break
+    return out
+
+
+def stage_data_aigvd(data: StreamData, val_meta, rclone: str) -> dict:
+    train = data.index
+    out = {"aigvd_train_videos": len(train),
+           "aigvd_train_real_fake": [int((train.label == 0).sum()), int((train.label == 1).sum())],
+           "aigvd_train_per_generator": train.groupby("generator").size().to_dict(),
+           "aigvd_val_videos": len(val_meta),
+           "aigvd_val_real_fake": [int((val_meta.label == 0).sum()), int((val_meta.label == 1).sum())],
+           "fake_share_train": float((train.label == 1).mean()), "pos_weight_used": 1.0,
+           "overlap_train_val_key": len(set(train.key) & set(val_meta.key)),
+           "overlap_train_val_generator_video": len(pairs(train) & pairs(val_meta))}
+    for name in ("vif_test", "aigvd_full_t2", "aigvd_full_t1"):
+        test = set_index(name, rclone)
+        out[f"overlap_trainval_{name}_key"] = len((set(train.key) | set(val_meta.key)) & set(test.key))
+        out[f"overlap_trainval_{name}_generator_video"] = len((pairs(train) | pairs(val_meta)) & pairs(test))
+    first = batch_digest(data, CFG["batch"], 100)
+    share = [np.mean(labels) for labels, _ in first]
+    out["first_100_batches_fake_share_mean_min_max"] = [float(np.mean(share)), float(min(share)), float(max(share))]
+    out["same_seed_same_first_100_batches"] = batch_digest(data, CFG["batch"], 100) == first
     out["sets"] = {k: list(v) for k, v in SETS.items()}
     return out
 
@@ -166,21 +204,26 @@ def stage_smoke(encoder: str, data: RamData, device, max_epochs: int = 40) -> di
             "seconds": round(time.time() - t0, 1)}
 
 
-def stage_epoch(encoder: str, data: RamData, val_meta, val_frames, device) -> dict:
-    model = build_model(encoder, 0, CFG["grad_checkpointing"]).to(device)
-    opt = make_optimizer(model, CFG)
+def stage_epoch(encoder: str, data, val_meta, val_frames, device, cfg: dict = CFG) -> dict:
+    model = build_model(encoder, 0, cfg["grad_checkpointing"]).to(device)
+    opt = make_optimizer(model, cfg)
     torch.cuda.reset_peak_memory_stats()
+    pos_weight = pos_weight_of(data.labels) if cfg["pos_weight"] else 1.0
+    stats: dict = {}
     t0 = time.time()
-    loss, step = train_epoch(model, opt, data, CFG, 0, 1, 0, CFG["max_epochs"], pos_weight_of(data.labels), device)
+    loss, step = train_epoch(model, opt, data, cfg, 0, 1, 0, cfg["max_epochs"], pos_weight, device, stats=stats)
+    after_train = memory_mib()
     torch.cuda.synchronize()
     t_train = time.time() - t0
     peak_train = torch.cuda.max_memory_allocated() / 2**20
     reserved = torch.cuda.max_memory_reserved() / 2**20
-    scores = predict(model, val_frames, device, CFG)
+    scores = predict(model, val_frames, device, cfg)
     t_val = time.time() - t0 - t_train
     return {"steps": step, "loss": loss, "train_seconds": round(t_train, 1),
             "train_video_per_s": round(len(data) / t_train, 1), "val_seconds": round(t_val, 1),
             "val_auroc_after_1_epoch": auroc(val_meta.label, scores), "train_peak_vram_mib": round(peak_train),
+            "val_mauroc_after_1_epoch": mauroc(val_meta[["generator", "label"]].assign(score=scores)),
+            "pos_weight": pos_weight, **stats, "memory_after_train": after_train, "memory_after_val": memory_mib(),
             "train_peak_reserved_mib": round(reserved),
             "cgroup_mib": round(int(Path("/sys/fs/cgroup/memory.current").read_text()) / 2**20)
             if Path("/sys/fs/cgroup/memory.current").exists() else None}
@@ -222,6 +265,7 @@ def main(argv=None) -> None:
     ap.add_argument("--stages", nargs="+", default=["config", "data", "smoke", "epoch", "cost"],
                     choices=["config", "data", "smoke", "epoch", "cost"])
     ap.add_argument("--encoders", nargs="+", default=list(ENCODERS), choices=ENCODERS)
+    ap.add_argument("--train-on", default="vif", choices=["vif", "aigvd"])
     ap.add_argument("--out", default="~/deepvision_runs/encsel_r0")
     ap.add_argument("--gpu-fraction", type=float, default=0.7)
     ap.add_argument("--rclone", default="rclone")
@@ -233,13 +277,19 @@ def main(argv=None) -> None:
     setup_logging()
     out = Path(a.out).expanduser()
     out.mkdir(parents=True, exist_ok=True)
+    aigvd = a.train_on == "aigvd"
+    if aigvd and {"smoke", "cost"} & set(a.stages):
+        ap.error("--train-on aigvd has the stages config, data and epoch")
+    cfg = CFG | {"pos_weight": not aigvd}
+    tag = "step3_" if aigvd else ""
     device = setup_device(a.gpu_fraction)
-    data, val_meta, val_frames = load_training("vif", a.rclone)
+    data, val_meta, val_frames = load_training(a.train_on, a.rclone)
     if "data" in a.stages:
-        merge(out / "r0_data.json", "data", stage_data(data, val_meta, a.rclone))
-    stages = {"config": lambda e: stage_config(e, device, len(data)),
+        stage = stage_data_aigvd if aigvd else stage_data
+        merge(out / f"r0_{tag}data.json", "data", stage(data, val_meta, a.rclone))
+    stages = {"config": lambda e: stage_config(e, device, len(data), cfg),
               "smoke": lambda e: stage_smoke(e, data, device),
-              "epoch": lambda e: stage_epoch(e, data, val_meta, val_frames, device),
+              "epoch": lambda e: stage_epoch(e, data, val_meta, val_frames, device, cfg),
               "cost": lambda e: stage_cost(e, val_frames, device)}
     failed = []
     for encoder in a.encoders:
@@ -256,7 +306,7 @@ def main(argv=None) -> None:
             finally:
                 gc.collect()
                 torch.cuda.empty_cache()
-            merge(out / f"r0_{encoder}.json", name, result)
+            merge(out / f"r0_{tag}{encoder}.json", name, result)
             LOG.info("R0 %s %s: %s", encoder, name,
                      json.dumps({k: v for k, v in result.items() if k not in ("blocks", "recipe", "history")},
                                 default=str)[:1500])
