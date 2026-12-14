@@ -74,6 +74,8 @@ class Data:
         orig_name = "vif_train" if train_on == "vif" else "aigvd_train"
         self.dct_field = "dct4" if cfg.get("dct_shift") else "dct"
         orig = CacheSet(cache / orig_name)
+        if self.dct_field not in orig.arrays[0]:
+            raise RuntimeError(f"{orig_name}: no cached {self.dct_field}; cache it with --dct4 for A11")
         variants = {v: CacheSet(cache / f"{orig_name}_{v}") for v in TRAIN_VARIANTS
                     if (cache / f"{orig_name}_{v}").is_dir() and any((cache / f"{orig_name}_{v}").glob("*.csv"))}
         train_keys, val_keys = training_keys(orig, train_on)

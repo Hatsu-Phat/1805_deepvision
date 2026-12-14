@@ -305,6 +305,12 @@ def test_cache_roundtrip_and_resume():
         w = c3cache.ShardWriter(d, "x-00001", 3, 4, D_IN)  # an unfinished shard is not "done" and not read
         assert not c3cache.shard_done(d, "x-00001", {"a"}) and len(CacheSet(d)) == 10
         del w
+        assert c3cache.shard_done(d, "x-00000", set(keys), ("tok", "dct", "dct4"))
+        w = c3cache.ShardWriter(d, "y-00000", 2, 4, D_IN, ("tok", "dct"))  # default cache: no dct4
+        w.add([{"key": f"z/v_{i}", "video_id": f"v_{i}", "label": 0, "generator": "z", "n_valid": 4} for i in (98, 99)],
+              {"tok": np.ones((2, 4, 49, D_IN)), "dct": np.ones((2, 4, 49, 126)), "dct4": np.ones((2, 4, 49, 126))})
+        w.close({"z/v_98", "z/v_99"})
+        assert not (d / "y-00000.dct4.npy").exists() and c3cache.shard_done(d, "y-00000", {"z/v_98", "z/v_99"})
 
 
 def test_cache_set_with_fake_stream():
@@ -324,8 +330,7 @@ def test_cache_set_with_fake_stream():
     def fn(clips):
         v = np.array([c[0] for c in clips], np.float32)
         tok = np.broadcast_to(v[:, None, None, None], (len(v), 16, 49, 8)).copy()
-        dct = np.zeros((len(v), 16, 49, 126), np.float32)
-        return {"tok": tok, "dct": dct, "dct4": dct}
+        return {"tok": tok, "dct": np.zeros((len(v), 16, 49, 126), np.float32)}
 
     saved = (c3cache.set_index, c3cache.set_spec, c3cache.videos)
     c3cache.set_index = lambda name, rclone="rclone": index

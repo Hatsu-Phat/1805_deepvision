@@ -2,7 +2,8 @@
 
     <out>/<encoder>/<set>/<shard>.tok.npy    (n, T, 49, 768) fp16  frozen tokens (encoder in bf16 autocast)
     <out>/<encoder>/<set>/<shard>.dct.npy    (n, T, 49, 126) fp16  F input, block grid on the JPEG grid
-    <out>/<encoder>/<set>/<shard>.dct4.npy   (n, T, 49, 126) fp16  F input, grid moved by 4 px (A11)
+    <out>/<encoder>/<set>/<shard>.dct4.npy   (n, T, 49, 126) fp16  F input, grid moved by 4 px (A11; only with --dct4:
+                                                                   +0.19 MiB / clip, A11 is an extension ablation)
     <out>/<encoder>/<set>/<shard>.csv        key, video_id, label, generator, n_valid  (written LAST = shard done)
 The arrays are written into memory maps as the shard streams in (a 3000-clip shard is 3.5 GiB of tokens, more than
 the 4 GiB container RAM), so memory stays at one batch. A shard whose csv exists and lists the index keys is skipped:
@@ -30,27 +31,29 @@ META = ["key", "video_id", "label", "generator", "n_valid"]
 DCT_DIM, TOKENS = 126, 49
 
 
-def shard_done(d: Path, shard: str, keys: set) -> bool:
+def shard_done(d: Path, shard: str, keys: set, fields=("tok", "dct")) -> bool:
     csv = d / f"{shard}.csv"
-    if not csv.exists() or not all((d / f"{shard}.{f}.npy").exists() for f in ("tok", "dct", "dct4")):
+    if not csv.exists() or not all((d / f"{shard}.{f}.npy").exists() for f in fields):
         return False
     got = pd.read_csv(csv, usecols=["key"])["key"]
     return len(got) == len(keys) and set(got) == keys
 
 
 class ShardWriter:
-    def __init__(self, d: Path, shard: str, n: int, frames: int, dim: int):
+    def __init__(self, d: Path, shard: str, n: int, frames: int, dim: int, fields=("tok", "dct", "dct4")):
         from numpy.lib.format import open_memmap
 
         self.d, self.shard, self.n, self.rows = d, shard, n, []
         (d / f"{shard}.csv").unlink(missing_ok=True)
-        self.tmp = {f: d / f"{shard}.{f}.tmp.npy" for f in ("tok", "dct", "dct4")}
+        self.tmp = {f: d / f"{shard}.{f}.tmp.npy" for f in fields}
         shape = {"tok": (n, frames, TOKENS, dim), "dct": (n, frames, TOKENS, DCT_DIM), "dct4": (n, frames, TOKENS, DCT_DIM)}
         self.arr = {f: open_memmap(self.tmp[f], mode="w+", dtype=np.float16, shape=shape[f]) for f in self.tmp}
 
     def add(self, metas: list[dict], arrays: dict[str, np.ndarray]) -> None:
         i = len(self.rows)
         for f, a in arrays.items():
+            if f not in self.arr:
+                continue
             if not np.isfinite(a).all():
                 raise RuntimeError(f"{self.shard}: NaN or Inf in {f}")
             self.arr[f][i:i + len(a)] = a.astype(np.float16)
@@ -72,14 +75,14 @@ class ShardWriter:
 
 
 def cache_set(name: str, out: Path, batch_fn, batch: int = 16, rclone: str = "rclone", streams: int = 1,
-              limit_shards: int | None = None) -> dict:
+              limit_shards: int | None = None, fields=("tok", "dct")) -> dict:
     """batch_fn(list of clips (JPEG bytes)) -> {"tok": (b, T, 49, D), "dct": ..., "dct4": ...} numpy."""
     d = out / name
     d.mkdir(parents=True, exist_ok=True)
     index = set_index(name, rclone)
     _, split, frames = set_spec(name)
     keys = {s.removesuffix(".tar"): set(g["key"]) for s, g in index.groupby("shard")}
-    todo = [s for s in sorted(keys) if not shard_done(d, s, keys[s])][:limit_shards]
+    todo = [s for s in sorted(keys) if not shard_done(d, s, keys[s], fields)][:limit_shards]
     LOG.info("%s: %d videos, %d shards, %d to do", name, len(index), len(keys), len(todo))
     seen, t0 = 0, time.time()
     for shard in todo:
@@ -91,7 +94,7 @@ def cache_set(name: str, out: Path, batch_fn, batch: int = 16, rclone: str = "rc
                 return
             res = batch_fn([v["frames"] for v in buf])
             if writer is None:
-                writer = ShardWriter(d, shard, len(keys[shard]), frames, res["tok"].shape[-1])
+                writer = ShardWriter(d, shard, len(keys[shard]), frames, res["tok"].shape[-1], fields)
             writer.add([{k: v[k] for k in META} for v in buf], res)
             seen += len(buf)
             buf = []
@@ -106,7 +109,7 @@ def cache_set(name: str, out: Path, batch_fn, batch: int = 16, rclone: str = "rc
     return {"set": name, "videos": seen, "seconds": round(time.time() - t0, 1)}
 
 
-def encoder_batch_fn(encoder, device, amp: bool = True):
+def encoder_batch_fn(encoder, device, amp: bool = True, dct4: bool = False):
     import torch
 
     from ..data.stream import decode_jpeg_batch
@@ -117,8 +120,10 @@ def encoder_batch_fn(encoder, device, amp: bool = True):
         x = decode_jpeg_batch(clips, device)
         with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
             tok = encoder(x)
-        return {"tok": tok.float().cpu().numpy(), "dct": dct_tokens(x).cpu().numpy(),
-                "dct4": dct_tokens(x, shift=4).cpu().numpy()}
+        out = {"tok": tok.float().cpu().numpy(), "dct": dct_tokens(x).cpu().numpy()}
+        if dct4:
+            out["dct4"] = dct_tokens(x, shift=4).cpu().numpy()
+        return out
 
     return fn
 
@@ -136,6 +141,7 @@ def main(argv=None) -> None:
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--gpu-fraction", type=float, default=0.6)
     ap.add_argument("--limit-shards", type=int)
+    ap.add_argument("--dct4", action="store_true", help="also cache the 4-px-shifted DCT (A11)")
     ap.add_argument("--rclone", default="rclone")
     a = ap.parse_args(argv)
     os.environ.setdefault("HF_HOME", os.path.expanduser("~/deepvision_cache/hf"))
@@ -154,9 +160,10 @@ def main(argv=None) -> None:
     out = Path(a.out).expanduser() / a.encoder
     out.mkdir(parents=True, exist_ok=True)
     (out / "encoder.json").write_text(json.dumps(enc.info | {"amp": "bf16", "commit": git_commit()}, indent=1))
-    fn = encoder_batch_fn(enc, device)
+    fn = encoder_batch_fn(enc, device, dct4=a.dct4)
+    fields = ("tok", "dct", "dct4") if a.dct4 else ("tok", "dct")
     for name in sets:
-        info = cache_set(name, out, fn, a.batch, a.rclone, limit_shards=a.limit_shards)
+        info = cache_set(name, out, fn, a.batch, a.rclone, limit_shards=a.limit_shards, fields=fields)
         LOG.info("%s; cache now %.1f GiB", json.dumps(info), cache_size(out))
 
 
