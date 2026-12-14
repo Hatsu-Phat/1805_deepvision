@@ -1,0 +1,164 @@
+"""Token + DCT cache of the training sets (c3_protocol §0: training sets only; test tokens are never cached).
+
+    <out>/<encoder>/<set>/<shard>.tok.npy    (n, T, 49, 768) fp16  frozen tokens (encoder in bf16 autocast)
+    <out>/<encoder>/<set>/<shard>.dct.npy    (n, T, 49, 126) fp16  F input, block grid on the JPEG grid
+    <out>/<encoder>/<set>/<shard>.dct4.npy   (n, T, 49, 126) fp16  F input, grid moved by 4 px (A11)
+    <out>/<encoder>/<set>/<shard>.csv        key, video_id, label, generator, n_valid  (written LAST = shard done)
+The arrays are written into memory maps as the shard streams in (a 3000-clip shard is 3.5 GiB of tokens, more than
+the 4 GiB container RAM), so memory stays at one batch. A shard whose csv exists and lists the index keys is skipped:
+an interrupted run continues with the next unfinished shard.
+
+    flock ~/deepvision_runs/.gpu.lock python -m deepvision.c3.cache --encoder vit_b16 --sets vif_train vif_train_r480 ...
+    python -m deepvision.c3.cache --encoder vit_b16 --group vif        (all cached sets of the ViF training)
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from .data import CACHE_SETS, SETS, set_index, set_spec, videos
+
+LOG = logging.getLogger("deepvision.c3")
+META = ["key", "video_id", "label", "generator", "n_valid"]
+DCT_DIM, TOKENS = 126, 49
+
+
+def shard_done(d: Path, shard: str, keys: set) -> bool:
+    csv = d / f"{shard}.csv"
+    if not csv.exists() or not all((d / f"{shard}.{f}.npy").exists() for f in ("tok", "dct", "dct4")):
+        return False
+    got = pd.read_csv(csv, usecols=["key"])["key"]
+    return len(got) == len(keys) and set(got) == keys
+
+
+class ShardWriter:
+    def __init__(self, d: Path, shard: str, n: int, frames: int, dim: int):
+        from numpy.lib.format import open_memmap
+
+        self.d, self.shard, self.n, self.rows = d, shard, n, []
+        (d / f"{shard}.csv").unlink(missing_ok=True)
+        self.tmp = {f: d / f"{shard}.{f}.tmp.npy" for f in ("tok", "dct", "dct4")}
+        shape = {"tok": (n, frames, TOKENS, dim), "dct": (n, frames, TOKENS, DCT_DIM), "dct4": (n, frames, TOKENS, DCT_DIM)}
+        self.arr = {f: open_memmap(self.tmp[f], mode="w+", dtype=np.float16, shape=shape[f]) for f in self.tmp}
+
+    def add(self, metas: list[dict], arrays: dict[str, np.ndarray]) -> None:
+        i = len(self.rows)
+        for f, a in arrays.items():
+            if not np.isfinite(a).all():
+                raise RuntimeError(f"{self.shard}: NaN or Inf in {f}")
+            self.arr[f][i:i + len(a)] = a.astype(np.float16)
+        self.rows += metas
+
+    def close(self, keys: set) -> None:
+        got = [r["key"] for r in self.rows]
+        if len(got) != self.n or set(got) != keys:
+            raise RuntimeError(f"{self.shard}: read {len(got)} videos, index lists {self.n}")
+        for f, a in self.arr.items():
+            a.flush()
+            del a
+        self.arr = {}
+        for f, t in self.tmp.items():
+            os.replace(t, self.d / f"{self.shard}.{f}.npy")
+        tmp = self.d / f"{self.shard}.csv.tmp"
+        pd.DataFrame(self.rows, columns=META).to_csv(tmp, index=False)
+        os.replace(tmp, self.d / f"{self.shard}.csv")
+
+
+def cache_set(name: str, out: Path, batch_fn, batch: int = 16, rclone: str = "rclone", streams: int = 1,
+              limit_shards: int | None = None) -> dict:
+    """batch_fn(list of clips (JPEG bytes)) -> {"tok": (b, T, 49, D), "dct": ..., "dct4": ...} numpy."""
+    d = out / name
+    d.mkdir(parents=True, exist_ok=True)
+    index = set_index(name, rclone)
+    _, split, frames = set_spec(name)
+    keys = {s.removesuffix(".tar"): set(g["key"]) for s, g in index.groupby("shard")}
+    todo = [s for s in sorted(keys) if not shard_done(d, s, keys[s])][:limit_shards]
+    LOG.info("%s: %d videos, %d shards, %d to do", name, len(index), len(keys), len(todo))
+    seen, t0 = 0, time.time()
+    for shard in todo:
+        writer, buf = None, []
+
+        def flush():
+            nonlocal buf, writer, seen
+            if not buf:
+                return
+            res = batch_fn([v["frames"] for v in buf])
+            if writer is None:
+                writer = ShardWriter(d, shard, len(keys[shard]), frames, res["tok"].shape[-1])
+            writer.add([{k: v[k] for k in META} for v in buf], res)
+            seen += len(buf)
+            buf = []
+
+        for v in videos(name, shards=[f"shards/{split}/{shard}.tar"], index=index, streams=streams, rclone=rclone):
+            buf.append(v)
+            if len(buf) == batch:
+                flush()
+        flush()
+        writer.close(keys[shard])
+        LOG.info("%s/%s done: %d videos, %.1f video/s", name, shard, seen, seen / max(time.time() - t0, 1e-9))
+    return {"set": name, "videos": seen, "seconds": round(time.time() - t0, 1)}
+
+
+def encoder_batch_fn(encoder, device, amp: bool = True):
+    import torch
+
+    from ..data.stream import decode_jpeg_batch
+    from .dct import dct_tokens
+
+    @torch.no_grad()
+    def fn(clips):
+        x = decode_jpeg_batch(clips, device)
+        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
+            tok = encoder(x)
+        return {"tok": tok.float().cpu().numpy(), "dct": dct_tokens(x).cpu().numpy(),
+                "dct4": dct_tokens(x, shift=4).cpu().numpy()}
+
+    return fn
+
+
+def cache_size(out: Path) -> float:
+    return sum(f.stat().st_size for f in out.rglob("*.npy")) / 2**30
+
+
+def main(argv=None) -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--encoder", required=True, choices=["vit_b16", "clip_b16"])
+    ap.add_argument("--sets", nargs="+", choices=sorted(SETS))
+    ap.add_argument("--group", choices=sorted(CACHE_SETS))
+    ap.add_argument("--out", default="~/deepvision_cache/c3")
+    ap.add_argument("--batch", type=int, default=16)
+    ap.add_argument("--gpu-fraction", type=float, default=0.6)
+    ap.add_argument("--limit-shards", type=int)
+    ap.add_argument("--rclone", default="rclone")
+    a = ap.parse_args(argv)
+    os.environ.setdefault("HF_HOME", os.path.expanduser("~/deepvision_cache/hf"))
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    sets = (a.sets or []) + (CACHE_SETS[a.group] if a.group else [])
+    if not sets:
+        ap.error("give --sets or --group")
+
+    from ..train.run import git_commit, setup_device
+    from .model import build_encoder
+
+    device = setup_device(a.gpu_fraction)
+    if device.type != "cuda":
+        raise RuntimeError("token caching needs a GPU")
+    enc = build_encoder(a.encoder).to(device)
+    out = Path(a.out).expanduser() / a.encoder
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "encoder.json").write_text(json.dumps(enc.info | {"amp": "bf16", "commit": git_commit()}, indent=1))
+    fn = encoder_batch_fn(enc, device)
+    for name in sets:
+        info = cache_set(name, out, fn, a.batch, a.rclone, limit_shards=a.limit_shards)
+        LOG.info("%s; cache now %.1f GiB", json.dumps(info), cache_size(out))
+
+
+if __name__ == "__main__":
+    main()

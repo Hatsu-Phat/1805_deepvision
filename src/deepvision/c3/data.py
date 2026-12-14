@@ -1,0 +1,207 @@
+"""C3 sets, token cache reader, pair sampler and ablation configurations (no torch at import).
+
+Sets are (root, split, frames per stored clip). C3 sees EVERY stored frame (T2: 16, T1: 8), unlike the encoder
+selection which used 8 of 16. Variant sets come from the C1 variant datasets (scripts/c3/variants.py in the workspace):
+split "<set>_<variant>", key "<generator>/<video_id>" = key of the original clip (the pairing key).
+"""
+from __future__ import annotations
+
+import hashlib
+import os
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from ..data.stream import ShardStream, is_remote, read_index, shard_paths
+from ..encsel.data import CACHE, DRIVE, TRSUB, cached_root
+
+VAR_T2 = f"{DRIVE}/c3var_c2v3c23_v1"
+VAR_T1 = f"{DRIVE}/c3var_c2v3c23s_v1"
+TRAIN_VARIANTS = ("r480", "r320", "fpsrep", "cut", "crf18")
+EVAL_VARIANTS = ("orig", "reenc", "crf28", "crf33", "r240", "blur1", "jpeg60", "lanczos320")
+PAIR_POOLS = {"S": ("r480", "r320"), "T": ("fpsrep", "cut"), "F": ("r480", "r320", "crf18")}
+VAL_FRAC = 0.10
+
+SETS = {
+    "vif_train": (f"{DRIVE}/vif_c2v3c23_v1", "vif_train", 16),
+    "vif_test": (f"{DRIVE}/vif_c2v3c23_v1", "vif_test", 16),
+    "aigvd_train": (TRSUB, "aigvd_train_sub", 16),
+    "aigvd_val": (TRSUB, "aigvd_val_sub", 16),
+    "aigvd_full_t2": (f"{DRIVE}/aigvd_full_c2v3c23_v1", "aigvd_test", 16),
+    "aigvd_full_t1": (f"{DRIVE}/aigvd_full_c2v3c23s_v1", "aigvd_test", 8),
+    "aigvd_int": (f"{DRIVE}/aigvd_int_c2v3c23_v1", "aigvd_int", 16),
+    "aigvd_int_t1": (f"{DRIVE}/aigvd_int_c2v3c23s_v1", "aigvd_int", 8),
+}
+for _v in TRAIN_VARIANTS:
+    SETS[f"vif_train_{_v}"] = (VAR_T2, f"vif_train_{_v}", 16)
+    SETS[f"aigvd_train_{_v}"] = (VAR_T2, f"aigvd_train_{_v}", 16)
+for _v in EVAL_VARIANTS:
+    SETS[f"eval_{_v}"] = (VAR_T2, f"eval_{_v}", 16)
+    SETS[f"eval_{_v}_t1"] = (VAR_T1, f"eval_{_v}", 8)
+
+# what is cached (training) and what is only streamed (test, c3_protocol §0: test tokens are never cached)
+CACHE_SETS = {"vif": ["vif_train", *[f"vif_train_{v}" for v in TRAIN_VARIANTS]],
+              "aigvd": ["aigvd_train", "aigvd_val", *[f"aigvd_train_{v}" for v in TRAIN_VARIANTS]]}
+
+# ablations (c3_protocol §5); core first. Each entry overrides head / loss / pair settings of A0.
+ABLATIONS = {
+    "A0": {},
+    "A1": {"head": {"branches": ["T", "F"]}},
+    "A2": {"head": {"branches": ["S", "F"]}},
+    "A3": {"head": {"branches": ["S", "T"]}},
+    "A4": {"head": {"branches": ["S"]}},
+    "A5": {"head": {"branches": ["T"]}},
+    "A6": {"head": {"branches": ["F"]}},
+    "A7": {"loss": {"inv": "none", "lam": 0.0}},
+    "A8": {"loss": {"inv": "fused"}},
+    "A9": {"role_swap": True},
+    "A10a": {"head": {"mixer": "conv"}},
+    "A10b": {"head": {"mixer": "none"}},
+    "A11": {"dct_shift": 4},
+}
+CORE = ("A0", "A1", "A2", "A3", "A7", "A8", "A9")
+
+
+def ablation_config(name: str, base: dict) -> dict:
+    """base: {"head": {...}, "loss": {...}, "role_swap": False, "dct_shift": 0, ...}; returns a new dict."""
+    over = ABLATIONS[name]
+    cfg = {k: (dict(v) if isinstance(v, dict) else v) for k, v in base.items()}
+    for k, v in over.items():
+        cfg[k] = cfg.get(k, {}) | v if isinstance(v, dict) else v
+    cfg["ablation"] = name
+    return cfg
+
+
+def pair_pools(role_swap: bool = False, inv: str = "branch") -> dict[str, tuple[str, ...]]:
+    if inv == "fused":
+        return {"fused": TRAIN_VARIANTS}
+    pools = dict(PAIR_POOLS)
+    if role_swap:  # A9: S gets the frame-rate / length pairs, T the downscale pairs
+        pools["S"], pools["T"] = PAIR_POOLS["T"], PAIR_POOLS["S"]
+    return pools
+
+
+def name_bucket(video_id: str) -> float:
+    """= features.scout.name_bucket (vif_val: first 10 % of the name hash, the split of the baselines)."""
+    return int(hashlib.sha1(str(video_id).encode()).hexdigest()[:8], 16) / 2**32
+
+
+def is_val(video_ids) -> np.ndarray:
+    return np.array([name_bucket(v) < VAL_FRAC for v in video_ids])
+
+
+def set_spec(name: str, cache: str = CACHE) -> tuple[str, str, int]:
+    root, split, frames = SETS[name]
+    root = cached_root(root, split, cache)
+    return (root if is_remote(root) else os.path.expanduser(root)), split, frames
+
+
+def set_index(name: str, rclone: str = "rclone") -> pd.DataFrame:
+    root, split, frames = set_spec(name)
+    index = read_index(root, split, rclone)
+    if index["key"].duplicated().any():
+        raise RuntimeError(f"{name}: duplicate keys in the index")
+    if "n_frames" in index and int(index["n_frames"].max()) != frames:
+        raise RuntimeError(f"{name}: clips of {int(index['n_frames'].max())} frames, expected {frames}")
+    return index
+
+
+def videos(name: str, shards: list[str] | None = None, index: pd.DataFrame | None = None, streams: int = 2,
+           rclone: str = "rclone", keep: set | None = None) -> ShardStream:
+    root, split, frames = set_spec(name)
+    if shards is None:
+        shards = shard_paths(set_index(name, rclone) if index is None else index, split)
+    return ShardStream(root, shards, keep=keep, streams=streams, rclone=rclone, frame_indices=list(range(frames)))
+
+
+# ------------------------------------------------------------------------------------------------ cache reader
+class CacheSet:
+    """Cached tokens of one set: <dir>/<shard>.csv (written last) + <shard>.tok.npy (n, T, 49, D) fp16 +
+    <shard>.dct.npy / <shard>.dct4.npy (n, T, 49, 126) fp16, opened as memory maps."""
+
+    FIELDS = ("tok", "dct", "dct4")
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        csvs = sorted(self.path.glob("*.csv"))
+        if not csvs:
+            raise FileNotFoundError(f"no cached shard in {self.path}")
+        metas, self.arrays = [], []
+        for i, c in enumerate(csvs):
+            m = pd.read_csv(c)
+            arr = {f: np.load(c.with_suffix(f".{f}.npy"), mmap_mode="r") for f in self.FIELDS
+                   if c.with_suffix(f".{f}.npy").exists()}
+            if any(len(a) != len(m) for a in arr.values()):
+                raise RuntimeError(f"{c}: rows differ from the arrays")
+            metas.append(m.assign(_shard=i, _row=np.arange(len(m))))
+            self.arrays.append(arr)
+        self.meta = pd.concat(metas, ignore_index=True)
+        if self.meta["key"].duplicated().any():
+            raise RuntimeError(f"{self.path}: duplicate keys")
+        self.pos = dict(zip(self.meta["key"], zip(self.meta["_shard"], self.meta["_row"])))
+
+    def __len__(self):
+        return len(self.meta)
+
+    def __contains__(self, key):
+        return key in self.pos
+
+    def get(self, keys: list[str], field: str) -> np.ndarray:
+        """Rows of `keys` (all present) stacked, fp16."""
+        return np.stack([self.arrays[s][field][r] for s, r in (self.pos[k] for k in keys)])
+
+
+class PairSampler:
+    """Batches of original clips with, for every pair pool, one variant per clip drawn uniformly among the variants
+    cached for that clip; order and draws depend only on (seed, epoch)."""
+
+    def __init__(self, orig: CacheSet, variants: dict[str, CacheSet], keys: list[str], pools: dict, dct_field="dct"):
+        self.orig, self.variants, self.keys = orig, variants, list(keys)
+        self.pools, self.dct_field = pools, dct_field
+        lab = orig.meta.set_index("key")["label"]
+        self.labels = lab.loc[self.keys].to_numpy(np.int64)
+        self.coverage = {p: float(np.mean([any(k in variants[v] for v in vs if v in variants) for k in self.keys]))
+                         for p, vs in pools.items()}
+
+    def __len__(self):
+        return len(self.keys)
+
+    def draw(self, keys: list[str], pool: tuple, rng) -> list[str | None]:
+        out = []
+        for k in keys:
+            have = [v for v in pool if v in self.variants and k in self.variants[v]]
+            out.append(have[rng.integers(len(have))] if have else None)
+        return out
+
+    def gather(self, keys: list[str], chosen: list[str | None]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """(tok, dct, mask) of the chosen variants; rows without a pair hold the original clip."""
+        tok = self.orig.get(keys, "tok").copy()
+        dct = self.orig.get(keys, self.dct_field).copy()
+        mask = np.array([c is not None for c in chosen])
+        for v in {c for c in chosen if c}:
+            rows = [i for i, c in enumerate(chosen) if c == v]
+            sub = [keys[i] for i in rows]
+            tok[rows] = self.variants[v].get(sub, "tok")
+            dct[rows] = self.variants[v].get(sub, self.dct_field)
+        return tok, dct, mask
+
+    def epoch(self, batch: int, seed: int, epoch: int):
+        order = np.random.default_rng([seed, epoch]).permutation(len(self.keys))
+        for step, i in enumerate(range(0, len(order), batch)):
+            idx = order[i:i + batch]
+            keys = [self.keys[j] for j in idx]
+            pairs = {}
+            for pi, (p, pool) in enumerate(sorted(self.pools.items())):
+                rng = np.random.default_rng([seed, epoch, step, pi])
+                pairs[p] = self.gather(keys, self.draw(keys, pool, rng))
+            yield {"keys": keys, "tok": self.orig.get(keys, "tok"), "dct": self.orig.get(keys, self.dct_field),
+                   "y": self.labels[idx], "pairs": pairs}
+
+
+def training_keys(orig: CacheSet, train_on: str) -> tuple[list[str], list[str]]:
+    """(train keys, val keys). ViF: the 10 % name-hash split of the baselines; AIGVD: aigvd_val is its own set."""
+    if train_on == "vif":
+        v = is_val(orig.meta["video_id"])
+        return list(orig.meta["key"][~v]), list(orig.meta["key"][v])
+    return list(orig.meta["key"]), []
