@@ -269,7 +269,7 @@ def test_same_seed_same_result():
         h.train()
         torch.manual_seed(11)
         loss, _ = c3_loss(h, tok, dct, y, None, {})
-        losses.append(float(loss))
+        losses.append(float(loss.detach()))
     assert losses[0] == losses[1]
 
 
