@@ -107,7 +107,8 @@ def build_encoder(name: str) -> TokenEncoder:
         full = CLIPVisionModel.from_pretrained(SPECS[name]["model_id"], revision=SPECS[name]["revision"],
                                                dtype=torch.float32)
         mean, std = encoder_stats(name)
-        enc = TokenEncoder(name, full.vision_model, mean, std)
+        # transformers 5.8 (server) wraps the tower in .vision_model; newer releases (5.27, laptop) flatten it
+        enc = TokenEncoder(name, getattr(full, "vision_model", full), mean, std)
         enc.info["library"] = f"transformers {transformers.__version__}"
     else:
         raise ValueError(f"unknown encoder {name!r}")
