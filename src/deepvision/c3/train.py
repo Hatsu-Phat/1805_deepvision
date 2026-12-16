@@ -41,7 +41,8 @@ from .model import C3Head, block_params
 LOG = logging.getLogger("deepvision")
 OPT = {"lr": 3e-4, "weight_decay": 0.05, "batch": 32, "max_epochs": 100, "min_epochs": 10, "patience": 5,
        "warmup_epochs": 1, "clip": 1.0, "lr_floor": 0.01}
-BASE = {"head": {}, "loss": {"beta": 0.5, "lam": 0.3, "inv": "branch"}, "role_swap": False, "dct_shift": 0, "opt": OPT}
+BASE = {"head": {}, "loss": {"beta": 0.5, "lam": 0.3, "inv": "branch", "pair_balance": True, "pair_stopgrad": False},
+        "role_swap": False, "dct_shift": 0, "opt": OPT}
 GRID = {"lam": (0.1, 0.3, 1.0), "lr": (1e-4, 3e-4)}
 
 
@@ -49,8 +50,10 @@ class NonFiniteError(RuntimeError):
     pass
 
 
-def run_config(ablation: str, lam: float | None = None, lr: float | None = None) -> dict:
+def run_config(ablation: str, lam: float | None = None, lr: float | None = None, pair_stopgrad: bool = False,
+               pair_balance: bool = True) -> dict:
     base = {k: (dict(v) if isinstance(v, dict) else v) for k, v in BASE.items()}
+    base["loss"]["pair_stopgrad"], base["loss"]["pair_balance"] = pair_stopgrad, pair_balance
     if lam is not None:
         base["loss"]["lam"] = lam
     if lr is not None:
@@ -59,7 +62,8 @@ def run_config(ablation: str, lam: float | None = None, lr: float | None = None)
 
 
 def run_name(encoder: str, train_on: str, cfg: dict, seed: int) -> str:
-    return (f"c3_{encoder}_{train_on}_{cfg['ablation']}_lam{cfg['loss']['lam']:g}_lr{cfg['opt']['lr']:g}"
+    tag = ("_sg" if cfg["loss"].get("pair_stopgrad") else "") + ("" if cfg["loss"].get("pair_balance", True) else "_nobal")
+    return (f"c3_{encoder}_{train_on}_{cfg['ablation']}_lam{cfg['loss']['lam']:g}_lr{cfg['opt']['lr']:g}{tag}"
             f"_s{seed}")
 
 
@@ -88,12 +92,14 @@ class Data:
         pools = pair_pools(cfg.get("role_swap", False), cfg["loss"]["inv"])
         if cfg["loss"]["inv"] == "none":
             pools = {}
-        self.sampler = PairSampler(orig, variants, train_keys, pools, self.dct_field)
+        self.sampler = PairSampler(orig, variants, train_keys, pools, self.dct_field,
+                                   gen_balance=cfg["loss"].get("pair_balance", True))
         self.val_meta = val_set.meta.set_index("key").loc[val_keys].reset_index()[["key", "video_id", "label", "generator"]]
         self.val_set, self.val_keys = val_set, val_keys
         self.info = {"train_set": orig_name, "train_videos": len(train_keys), "val_videos": len(val_keys),
                      "variants_cached": sorted(variants), "pair_pools": {k: list(v) for k, v in pools.items()},
-                     "pair_coverage": self.sampler.coverage, "dct_field": self.dct_field}
+                     "pair_coverage": self.sampler.coverage, "pair_gen_weight": self.sampler.gen_weight,
+                     "dct_field": self.dct_field}
 
 
 @torch.no_grad()
@@ -119,8 +125,8 @@ def train_epoch(head, opt, data: Data, cfg: dict, seed: int, epoch: int, step: i
     for done, b in enumerate(data.sampler.epoch(o["batch"], seed, epoch), 1):
         for g in opt.param_groups:
             g["lr"] = o["lr"] * sched(step)
-        pairs = {p: (to_dev(t, device), to_dev(d, device), torch.from_numpy(m).to(device))
-                 for p, (t, d, m) in b["pairs"].items()}
+        pairs = {p: (to_dev(t, device), to_dev(d, device), torch.from_numpy(m).to(device), torch.from_numpy(w).to(device))
+                 for p, (t, d, m, w) in b["pairs"].items()}
         loss, parts = c3_loss(head, to_dev(b["tok"], device), to_dev(b["dct"], device),
                               torch.from_numpy(b["y"]).to(device), pairs, cfg["loss"])
         if not torch.isfinite(loss):
@@ -243,6 +249,8 @@ def main(argv=None) -> None:
     ap.add_argument("--seeds", nargs="+", type=int, default=[0])
     ap.add_argument("--lam", type=float, help="fixed after C3 (selection.json)")
     ap.add_argument("--lr", type=float)
+    ap.add_argument("--pair-stopgrad", action="store_true", help="extended ablation: no gradient through the original side")
+    ap.add_argument("--no-pair-balance", action="store_true", help="plain pair mean (no label / generator balance)")
     ap.add_argument("--grid", action="store_true", help="C3 step: A0, seed 0, lambda x lr grid on validation")
     ap.add_argument("--cache", default="~/deepvision_cache/c3")
     ap.add_argument("--runs", default="~/deepvision_runs")
@@ -264,7 +272,8 @@ def main(argv=None) -> None:
         return
     for abl in a.ablation:
         for seed in a.seeds:
-            run_one(a.encoder, a.train_on, run_config(abl, a.lam, a.lr), seed, cache, runs, device)
+            run_one(a.encoder, a.train_on, run_config(abl, a.lam, a.lr, a.pair_stopgrad, not a.no_pair_balance), seed,
+                    cache, runs, device)
 
 
 if __name__ == "__main__":

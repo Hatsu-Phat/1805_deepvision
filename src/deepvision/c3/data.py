@@ -152,17 +152,45 @@ class CacheSet:
         return np.stack([self.arrays[s][field][r] for s, r in (self.pos[k] for k in keys)])
 
 
+GEN_WEIGHT_CAP = 3.0
+
+
+def gen_weights(gens: np.ndarray, labels: np.ndarray, has_pair: np.ndarray, cap: float = GEN_WEIGHT_CAP) -> dict:
+    """{fake generator: weight} for the generators with at least one pair: w_g = c / coverage_g, c such that the
+    weights average 1 over the fake pairs, then min(w_g, cap). Generators without pairs are absent (no pair to weigh)."""
+    fake = labels == 1
+    cov = {}
+    for g in np.unique(gens[fake]):
+        m = fake & (gens == g)
+        if has_pair[m].any():
+            cov[g] = (float(has_pair[m].mean()), int(has_pair[m].sum()))
+    if not cov:
+        return {}
+    n_pairs = sum(n for _, n in cov.values())
+    # sum_g n_pairs_g * c / cov_g = n_pairs  ->  c = n_pairs / sum_g (n_pairs_g / cov_g)
+    c = n_pairs / sum(n / f for f, n in cov.values())
+    return {g: min(c / f, cap) for g, (f, _) in cov.items()}
+
+
 class PairSampler:
     """Batches of original clips with, for every pair pool, one variant per clip drawn uniformly among the variants
     cached for that clip; order and draws depend only on (seed, epoch)."""
 
-    def __init__(self, orig: CacheSet, variants: dict[str, CacheSet], keys: list[str], pools: dict, dct_field="dct"):
+    def __init__(self, orig: CacheSet, variants: dict[str, CacheSet], keys: list[str], pools: dict, dct_field="dct",
+                 gen_balance: bool = True, gen_cap: float = GEN_WEIGHT_CAP):
         self.orig, self.variants, self.keys = orig, variants, list(keys)
         self.pools, self.dct_field = pools, dct_field
-        lab = orig.meta.set_index("key")["label"]
-        self.labels = lab.loc[self.keys].to_numpy(np.int64)
-        self.coverage = {p: float(np.mean([any(k in variants[v] for v in vs if v in variants) for k in self.keys]))
-                         for p, vs in pools.items()}
+        meta = orig.meta.set_index("key").loc[self.keys]
+        self.labels = meta["label"].to_numpy(np.int64)
+        gens = meta["generator"].astype(str).to_numpy()
+        has = {p: np.array([any(k in variants[v] for v in vs if v in variants) for k in self.keys], dtype=bool)
+               for p, vs in pools.items()}
+        self.coverage = {p: float(h.mean()) if len(h) else 0.0 for p, h in has.items()}
+        # (ii) R0-C1 review 16/12: fake rows of a pool weighted by the inverse pair coverage of their generator, among
+        # the generators that HAVE pairs in that pool, normalised to mean 1 over the fake pairs, capped at gen_cap.
+        self.gen_weight = {p: (gen_weights(gens, self.labels, h, gen_cap) if gen_balance else {}) for p, h in has.items()}
+        self.row_weight = {p: np.array([self.gen_weight[p].get(g, 1.0) if y == 1 else 1.0
+                                        for g, y in zip(gens, self.labels)], dtype=np.float32) for p in pools}
 
     def __len__(self):
         return len(self.keys)
@@ -194,7 +222,8 @@ class PairSampler:
             pairs = {}
             for pi, (p, pool) in enumerate(sorted(self.pools.items())):
                 rng = np.random.default_rng([seed, epoch, step, pi])
-                pairs[p] = self.gather(keys, self.draw(keys, pool, rng))
+                tok, dct, mask = self.gather(keys, self.draw(keys, pool, rng))
+                pairs[p] = (tok, dct, mask, np.where(mask, self.row_weight[p][idx], 0.0).astype(np.float32))
             yield {"keys": keys, "tok": self.orig.get(keys, "tok"), "dct": self.orig.get(keys, self.dct_field),
                    "y": self.labels[idx], "pairs": pairs}
 

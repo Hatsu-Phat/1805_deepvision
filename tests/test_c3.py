@@ -13,10 +13,10 @@ import pandas as pd
 import torch
 
 from deepvision.c3 import cache as c3cache
-from deepvision.c3.data import (ABLATIONS, CORE, PAIR_POOLS, CacheSet, PairSampler, ablation_config, is_val,
+from deepvision.c3.data import (ABLATIONS, CORE, PAIR_POOLS, CacheSet, PairSampler, ablation_config, gen_weights, is_val,
                                 pair_pools, training_keys)
 from deepvision.c3.dct import block_dct, dct_matrix, dct_tokens, inverse_block_dct, luma
-from deepvision.c3.loss import c3_loss
+from deepvision.c3.loss import c3_loss, pair_mse
 from deepvision.c3.model import C3Head, Mixer, TokenEncoder, block_params, describe, param_hash, pool_tokens
 from deepvision.c3.train import BASE, Data, build_head, fit, run_config
 from deepvision.eval.metrics import auroc
@@ -315,11 +315,11 @@ def test_cache_roundtrip_and_resume():
 
 def test_cache_set_with_fake_stream():
     keys, lab = _keys(7)
-    index = pd.DataFrame({"key": keys, "shard": ["vif_train-00000.tar"] * 4 + ["vif_train-00001.tar"] * 3,
-                          "n_frames": 16})
+    index = pd.DataFrame({"key": keys, "video_id": [k.split("/")[1] for k in keys], "label": [lab[k] for k in keys],
+                          "shard": ["vif_train-00000.tar"] * 4 + ["vif_train-00001.tar"] * 3, "n_frames": 16})
     calls = []
 
-    def fake_videos(name, shards, index, streams, rclone):
+    def fake_videos(name, shards, index, streams, rclone, keep=None):  # ignores keep: cache_set must filter by key
         calls.append(shards)
         for s in shards:
             sname = s.rsplit("/", 1)[-1]
@@ -345,6 +345,16 @@ def test_cache_set_with_fake_stream():
             assert len(calls) == 2 and calls[1] == ["shards/vif_train/vif_train-00001.tar"]
             cs = CacheSet(out / "vif_train")
             assert len(cs) == 7 and cs.get(["gen/v_5"], "tok")[0, 15, 48, 7] == 5
+        with tempfile.TemporaryDirectory() as tmp:  # R0 sample: only the kept keys, from the shards holding them
+            out, keep = Path(tmp), {"real/v_0", "gen/v_5", "real/v_6"}
+            c3cache.cache_set("vif_train", out, fn, batch=2, keep=keep)
+            cs = CacheSet(out / "vif_train")
+            assert set(cs.meta["key"]) == keep and cs.get(["real/v_6"], "tok")[0, 0, 0, 0] == 6
+            n = len(calls)
+            c3cache.cache_set("vif_train", out, fn, batch=2, keep=keep)  # resume: nothing left
+            assert len(calls) == n
+        sk = c3cache.sample_keys(index, 4)
+        assert len(sk) == 4 and sum(lab[k] for k in sk) == 2 and sk == c3cache.sample_keys(index.sample(frac=1, random_state=3), 4)
     finally:
         c3cache.set_index, c3cache.set_spec, c3cache.videos = saved
 
@@ -369,7 +379,8 @@ def test_pair_sampler_consistency_and_determinism():
             idx = [int(k.split("_")[-1]) for k in b["keys"]]
             assert b["y"].tolist() == [lab[k] for k in b["keys"]]
             assert b["tok"][:, 0, 0, 0].tolist() == idx
-            for p, (tok, dct, mask) in b["pairs"].items():
+            for p, (tok, dct, mask, w) in b["pairs"].items():
+                assert np.array_equal(w, mask.astype(np.float32))  # one fake generator: weight 1 where paired, else 0
                 for j, i in enumerate(idx):
                     v = tok[j, 0, 0, 0]
                     if mask[j]:
@@ -383,6 +394,80 @@ def test_pair_sampler_consistency_and_determinism():
                         assert mask[j] == (5 <= i < 15)
         b3 = list(s.epoch(6, seed=1, epoch=1))
         assert [b["keys"] for b in b3] != [b["keys"] for b in b1]
+
+
+def test_gen_weights_inverse_coverage_capped():
+    gens = np.array(["a"] * 10 + ["b"] * 10 + ["c"] * 10 + ["r"] * 10)
+    labels = np.array([1] * 30 + [0] * 10)
+    has = np.zeros(40, bool)
+    has[:10] = True       # a: coverage 1.0, 10 pairs
+    has[10:12] = True     # b: coverage 0.2, 2 pairs
+    has[30:40] = True     # real: ignored
+    w = gen_weights(gens, labels, has, cap=100.0)
+    assert set(w) == {"a", "b"}  # c has no pair: no weight
+    # c = 12 / (10/1 + 2/0.2) = 0.6 -> a 0.6, b 3.0; mean over the fake pairs = (10*0.6 + 2*3) / 12 = 1
+    assert abs(w["a"] - 0.6) < 1e-9 and abs(w["b"] - 3.0) < 1e-9
+    has[10:12], has[12] = False, False
+    has[10] = True        # b: coverage 0.1 -> uncapped weight > 3
+    w = gen_weights(gens, labels, has)
+    assert w["b"] == 3.0 and w["a"] < 1.0
+    assert gen_weights(gens, labels, np.zeros(40, bool)) == {}
+
+
+def test_pair_mse_label_balance_and_weights():
+    a = torch.tensor([1.0, 1.0, 1.0, 1.0, 0.0])
+    b = torch.tensor([0.0, 0.0, 0.0, 3.0, 0.0])  # se = 1, 1, 1, 4, 0
+    y = torch.tensor([0, 0, 0, 1, 1])
+    m = torch.tensor([True, True, True, True, False])
+    assert abs(float(pair_mse(a, b, m, None, y, balance=False)) - 1.75) < 1e-6    # (1+1+1+4)/4
+    assert abs(float(pair_mse(a, b, m, None, y, balance=True)) - 2.5) < 1e-6      # (mean real 1 + mean fake 4) / 2
+    w = torch.tensor([1.0, 1.0, 2.0, 1.0, 5.0])
+    assert abs(float(pair_mse(a, b, m, w, y, balance=True)) - 2.5) < 1e-6         # weights only reweight within a label
+    a2 = torch.tensor([1.0, 0.0, 1.0, 3.0, 0.0])
+    b2 = torch.tensor([0.0, 2.0, 0.0, 3.0, 0.0])  # real se 1, 4, 1 with w 1, 1, 2 -> (1 + 4 + 2) / 4 = 1.75; fake se 0
+    assert abs(float(pair_mse(a2, b2, m, w, y, balance=True)) - (1.75 + 0.0) / 2) < 1e-6
+    only_real = torch.tensor([True, True, False, False, False])
+    assert abs(float(pair_mse(a, b, only_real, None, y, balance=True)) - 1.0) < 1e-6  # one label present: its mean
+    assert float(pair_mse(a, b, torch.zeros(5, dtype=torch.bool), None, y, balance=True)) == 0.0
+
+
+def test_pair_stopgrad_blocks_the_original_side():
+    head = _head().eval()
+    tok, dct = _inputs(b=4)
+    y = torch.tensor([0, 1, 0, 1])
+    pair = (tok + 0.7, dct + 0.7, torch.ones(4, dtype=torch.bool), torch.ones(4))
+
+    def grad(cfg):
+        t = tok.clone().requires_grad_(True)
+        loss, _ = c3_loss(head, t, dct, y, {r: pair for r in "STF"}, cfg)
+        return torch.autograd.grad(loss, t)[0]
+
+    g_bce = grad({"lam": 0.0, "inv": "none"})
+    assert torch.allclose(grad({"lam": 1.0, "pair_stopgrad": True}), g_bce, atol=1e-7)
+    assert not torch.allclose(grad({"lam": 1.0}), g_bce, atol=1e-5)
+    cfg = run_config("A0", pair_stopgrad=True)
+    assert cfg["loss"]["pair_stopgrad"] and cfg["loss"]["pair_balance"] and not BASE["loss"]["pair_stopgrad"]
+
+
+def test_pair_sampler_generator_weights():
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        keys = [f"real/v_{i}" for i in range(8)] + [f"ga/v_{i}" for i in range(8, 16)] + [f"gb/v_{i}" for i in range(16, 24)]
+        lab = {k: int(not k.startswith("real")) for k in keys}
+        _write_set(tmp / "o", keys, lab)
+        paired = keys[:8] + keys[8:16] + keys[16:18]  # real all, ga all (cov 1), gb 2/8 (cov 0.25)
+        _write_set(tmp / "r480", paired, lab, marker=1000)
+        s = PairSampler(CacheSet(tmp / "o"), {"r480": CacheSet(tmp / "r480")}, keys, {"S": ("r480",)}, "dct")
+        # c = 10 / (8/1 + 2/0.25) = 0.625 -> ga 0.625, gb 2.5 (< cap 3)
+        assert abs(s.gen_weight["S"]["ga"] - 0.625) < 1e-9 and abs(s.gen_weight["S"]["gb"] - 2.5) < 1e-9
+        for b in s.epoch(5, seed=0, epoch=0):
+            _, _, mask, w = b["pairs"]["S"]
+            for k, m, x in zip(b["keys"], mask, w):
+                want = 0.0 if not m else (1.0 if k.startswith("real") else s.gen_weight["S"][k.split("/")[0]])
+                assert abs(x - want) < 1e-6
+        flat = PairSampler(CacheSet(tmp / "o"), {"r480": CacheSet(tmp / "r480")}, keys, {"S": ("r480",)}, "dct",
+                           gen_balance=False)
+        assert flat.gen_weight["S"] == {} and set(flat.row_weight["S"].tolist()) == {1.0}
 
 
 def test_vif_val_split_and_training_keys():

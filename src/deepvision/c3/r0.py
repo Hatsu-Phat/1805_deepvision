@@ -106,11 +106,18 @@ def part_cache(encoder: str, cache: Path, n: int, rclone: str = "rclone") -> dic
         x = decode_jpeg_batch([v["frames"] for v in got], device)
         with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
             tok = enc(x).float().cpu().numpy()
+        with torch.no_grad():
+            tok32 = enc(x).float().cpu().numpy()  # fp32 reference of the bf16 cache
         keys = [v["key"] for v in got]
         dct = dct_tokens(x).cpu().numpy()
+        a, b = tok.reshape(-1, tok.shape[-1]), tok32.reshape(-1, tok32.shape[-1])
+        cos = (a * b).sum(1) / (np.linalg.norm(a, axis=1) * np.linalg.norm(b, axis=1) + 1e-12)
         out[name] = {"n": len(keys),
                      "tok_max_abs_diff": float(np.abs(store.get(keys, "tok").astype(np.float32) - tok).max()),
                      "tok_max_abs": float(np.abs(tok).max()),
+                     "bf16_vs_fp32_max_abs_diff": float(np.abs(tok - tok32).max()),
+                     "bf16_vs_fp32_rel_l2": float(np.linalg.norm(tok - tok32) / np.linalg.norm(tok32)),
+                     "bf16_vs_fp32_min_token_cos": float(cos.min()),
                      "dct_max_abs_diff": float(np.abs(store.get(keys, "dct").astype(np.float32) - dct).max())}
         print(name, json.dumps(out[name]))
     return out

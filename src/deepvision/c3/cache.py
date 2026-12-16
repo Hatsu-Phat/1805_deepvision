@@ -11,13 +11,19 @@ an interrupted run continues with the next unfinished shard.
 
     flock ~/deepvision_runs/.gpu.lock python -m deepvision.c3.cache --encoder vit_b16 --sets vif_train vif_train_r480 ...
     python -m deepvision.c3.cache --encoder vit_b16 --group vif        (all cached sets of the ViF training)
+    python -m deepvision.c3.cache --encoder vit_b16 --group vif --sample 500 --out ~/deepvision_cache/c3_r0
+                                         (R0: the same label-balanced 500 ViF keys in the original and every variant set)
+Disk (R0-C1 review 16/12): cache ONE training line at a time (vif, then aigvd after the ViF line is finished and its
+cache removed); before every set the run stops if `du -s ~` + the size of the set would pass --max-home-gib (250).
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import logging
 import os
+import subprocess
 import time
 from pathlib import Path
 
@@ -75,11 +81,14 @@ class ShardWriter:
 
 
 def cache_set(name: str, out: Path, batch_fn, batch: int = 16, rclone: str = "rclone", streams: int = 1,
-              limit_shards: int | None = None, fields=("tok", "dct")) -> dict:
-    """batch_fn(list of clips (JPEG bytes)) -> {"tok": (b, T, 49, D), "dct": ..., "dct4": ...} numpy."""
+              limit_shards: int | None = None, fields=("tok", "dct"), keep: set | None = None) -> dict:
+    """batch_fn(list of clips (JPEG bytes)) -> {"tok": (b, T, 49, D), "dct": ..., "dct4": ...} numpy.
+    keep: cache only these keys (a sample; give its own `out`, a sampled shard is not the full shard)."""
     d = out / name
     d.mkdir(parents=True, exist_ok=True)
     index = set_index(name, rclone)
+    if keep is not None:
+        index = index[index["key"].isin(keep)]
     _, split, frames = set_spec(name)
     keys = {s.removesuffix(".tar"): set(g["key"]) for s, g in index.groupby("shard")}
     todo = [s for s in sorted(keys) if not shard_done(d, s, keys[s], fields)][:limit_shards]
@@ -99,7 +108,11 @@ def cache_set(name: str, out: Path, batch_fn, batch: int = 16, rclone: str = "rc
             seen += len(buf)
             buf = []
 
-        for v in videos(name, shards=[f"shards/{split}/{shard}.tar"], index=index, streams=streams, rclone=rclone):
+        ids = None if keep is None else set(index.loc[index["key"].isin(keys[shard]), "video_id"].astype(str))
+        for v in videos(name, shards=[f"shards/{split}/{shard}.tar"], index=index, streams=streams, rclone=rclone,
+                        keep=ids):
+            if keep is not None and v["key"] not in keys[shard]:  # the stream filters by video_id only
+                continue
             buf.append(v)
             if len(buf) == batch:
                 flush()
@@ -128,6 +141,20 @@ def encoder_batch_fn(encoder, device, amp: bool = True, dct4: bool = False):
     return fn
 
 
+def sample_keys(index: pd.DataFrame, n: int) -> set:
+    """n keys, half real / half fake, the first ones by sha1(key) (deterministic)."""
+    idx = index.assign(h=[hashlib.sha1(k.encode()).hexdigest() for k in index["key"]]).sort_values("h")
+    return set(pd.concat([g.head(n // 2) for _, g in idx.groupby("label")])["key"])
+
+
+MIB_PER_VIDEO = {"tok": 16 * 49 * 768 * 2 / 2**20, "dct": 16 * 49 * 126 * 2 / 2**20, "dct4": 16 * 49 * 126 * 2 / 2**20}
+
+
+def home_gib() -> float:
+    r = subprocess.run(["du", "-s", "--block-size=1M", os.path.expanduser("~")], capture_output=True, text=True)
+    return int(r.stdout.split()[0]) / 1024 if r.stdout.strip() else float("nan")
+
+
 def cache_size(out: Path) -> float:
     return sum(f.stat().st_size for f in out.rglob("*.npy")) / 2**30
 
@@ -143,6 +170,9 @@ def main(argv=None) -> None:
     ap.add_argument("--limit-shards", type=int)
     ap.add_argument("--dct4", action="store_true", help="also cache the 4-px-shifted DCT (A11)")
     ap.add_argument("--rclone", default="rclone")
+    ap.add_argument("--sample", type=int, help="cache only N label-balanced keys of --sample-from (R0), into --out")
+    ap.add_argument("--sample-from", default="vif_train")
+    ap.add_argument("--max-home-gib", type=float, default=250.0, help="stop before a set that would pass this `du ~`")
     a = ap.parse_args(argv)
     os.environ.setdefault("HF_HOME", os.path.expanduser("~/deepvision_cache/hf"))
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -162,8 +192,14 @@ def main(argv=None) -> None:
     (out / "encoder.json").write_text(json.dumps(enc.info | {"amp": "bf16", "commit": git_commit()}, indent=1))
     fn = encoder_batch_fn(enc, device, dct4=a.dct4)
     fields = ("tok", "dct", "dct4") if a.dct4 else ("tok", "dct")
+    keep = sample_keys(set_index(a.sample_from, a.rclone), a.sample) if a.sample else None
     for name in sets:
-        info = cache_set(name, out, fn, a.batch, a.rclone, limit_shards=a.limit_shards, fields=fields)
+        n = len(keep) if keep is not None else len(set_index(name, a.rclone))
+        need, used = n * sum(MIB_PER_VIDEO[f] for f in fields) / 1024, home_gib()
+        LOG.info("%s: %d videos, ~%.1f GiB to cache; du ~ = %.1f GiB (limit %.0f)", name, n, need, used, a.max_home_gib)
+        if used + need > a.max_home_gib:
+            raise RuntimeError(f"{name}: du ~ {used:.1f} GiB + {need:.1f} GiB would pass {a.max_home_gib:.0f} GiB")
+        info = cache_set(name, out, fn, a.batch, a.rclone, limit_shards=a.limit_shards, fields=fields, keep=keep)
         LOG.info("%s; cache now %.1f GiB", json.dumps(info), cache_size(out))
 
 
