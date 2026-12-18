@@ -82,14 +82,16 @@ def part_cache(encoder: str, cache: Path, n: int, rclone: str = "rclone") -> dic
 
     from ..data.stream import decode_jpeg_batch
     from .dct import dct_tokens
-    from .model import build_encoder, encoder_stats
+    from .model import build_encoder, cache_precision, encode, encoder_stats
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    precision = cache_precision(cache / encoder)
     enc = build_encoder(encoder).to(device)
     mean, std = encoder_stats(encoder, enc.model if encoder == "vit_b16" else None)
     out = {"normalisation": {"used_mean": enc.info["mean"], "used_std": enc.info["std"], "config_mean": mean,
                              "config_std": std, "equal": bool(np.allclose(enc.info["mean"], mean) and
-                                                               np.allclose(enc.info["std"], std))}}
+                                                               np.allclose(enc.info["std"], std))},
+           "cache_precision": precision}
     from .data import videos
 
     for name in sum(CACHE_SETS.values(), []):
@@ -104,20 +106,21 @@ def part_cache(encoder: str, cache: Path, n: int, rclone: str = "rclone") -> dic
             if len(got) >= n:
                 break
         x = decode_jpeg_batch([v["frames"] for v in got], device)
-        with torch.no_grad(), torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
-            tok = enc(x).float().cpu().numpy()
         with torch.no_grad():
-            tok32 = enc(x).float().cpu().numpy()  # fp32 reference of the bf16 cache
+            tokb = encode(enc, x, "bf16").cpu().numpy()
+            tok32 = encode(enc, x, "fp32").cpu().numpy()
+        tok = tok32 if precision == "fp32" else tokb  # recomputed as the cache was made
         keys = [v["key"] for v in got]
         dct = dct_tokens(x).cpu().numpy()
-        a, b = tok.reshape(-1, tok.shape[-1]), tok32.reshape(-1, tok32.shape[-1])
+        a, b = tokb.reshape(-1, tokb.shape[-1]), tok32.reshape(-1, tok32.shape[-1])
         cos = (a * b).sum(1) / (np.linalg.norm(a, axis=1) * np.linalg.norm(b, axis=1) + 1e-12)
-        out[name] = {"n": len(keys),
+        out[name] = {"n": len(keys), "cache_precision": precision,
                      "tok_max_abs_diff": float(np.abs(store.get(keys, "tok").astype(np.float32) - tok).max()),
                      "tok_max_abs": float(np.abs(tok).max()),
-                     "bf16_vs_fp32_max_abs_diff": float(np.abs(tok - tok32).max()),
-                     "bf16_vs_fp32_rel_l2": float(np.linalg.norm(tok - tok32) / np.linalg.norm(tok32)),
-                     "bf16_vs_fp32_min_token_cos": float(cos.min()),
+                     "bf16_vs_fp32_max_abs_diff": float(np.abs(tokb - tok32).max()),
+                     "bf16_vs_fp32_rel_l2": float(np.linalg.norm(tokb - tok32) / np.linalg.norm(tok32)),
+                     "bf16_vs_fp32_token_cos": {"min": float(cos.min()), "p01": float(np.quantile(cos, 0.01)),
+                                                "median": float(np.median(cos))},
                      "dct_max_abs_diff": float(np.abs(store.get(keys, "dct").astype(np.float32) - dct).max())}
         print(name, json.dumps(out[name]))
     return out

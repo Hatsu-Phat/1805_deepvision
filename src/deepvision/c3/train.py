@@ -36,7 +36,7 @@ from ..train.loop import cosine_schedule
 from ..train.run import prepare_run, set_seed
 from .data import ABLATIONS, CacheSet, PairSampler, TRAIN_VARIANTS, ablation_config, pair_pools, training_keys
 from .loss import c3_loss
-from .model import C3Head, block_params
+from .model import C3Head, block_params, cache_precision
 
 LOG = logging.getLogger("deepvision")
 OPT = {"lr": 3e-4, "weight_decay": 0.05, "batch": 32, "max_epochs": 100, "min_epochs": 10, "patience": 5,
@@ -99,6 +99,7 @@ class Data:
         self.info = {"train_set": orig_name, "train_videos": len(train_keys), "val_videos": len(val_keys),
                      "variants_cached": sorted(variants), "pair_pools": {k: list(v) for k, v in pools.items()},
                      "pair_coverage": self.sampler.coverage, "pair_gen_weight": self.sampler.gen_weight,
+                     "encoder_precision": cache_precision(cache),
                      "dct_field": self.dct_field}
 
 

@@ -470,6 +470,45 @@ def test_pair_sampler_generator_weights():
         assert flat.gen_weight["S"] == {} and set(flat.row_weight["S"].tolist()) == {1.0}
 
 
+def test_single_branch_forward_matches_full_and_saves_memory():
+    head = _head().eval()
+    tok, dct = _inputs(b=3)
+    full = head(tok, dct)
+    for r in "STF":
+        part = head(tok, dct, only=[r])
+        assert part["logit"] is None and list(part["branch"]) == [r]
+        assert torch.allclose(part["branch"][r], full["branch"][r], atol=1e-6)
+    try:
+        _head(branches=["S", "F"])(tok, dct, only=["T"])
+        raise AssertionError("a branch outside the head must be refused")
+    except ValueError:
+        pass
+
+
+def test_precision_records():
+    from deepvision.c3.model import cache_precision
+    from deepvision.c3.score import run_precision
+
+    with tempfile.TemporaryDirectory() as tmp:
+        d = Path(tmp)
+        assert cache_precision(d) == "unknown"
+        (d / "encoder.json").write_text(json.dumps({"amp": "bf16"}))  # caches made before 18/12
+        assert cache_precision(d) == "bf16"
+        (d / "encoder.json").write_text(json.dumps({"precision": "fp32"}))
+        assert cache_precision(d) == "fp32"
+        runs = {}
+        for name, p in (("a", "fp32"), ("b", "fp32"), ("c", "bf16")):
+            (d / name).mkdir()
+            (d / name / "final.json").write_text(json.dumps({"data": {"encoder_precision": p}}))
+            runs[name] = d / name
+        assert run_precision({k: runs[k] for k in "ab"}) == "fp32"
+        try:
+            run_precision(runs)
+            raise AssertionError("mixed precisions must be refused")
+        except RuntimeError:
+            pass
+
+
 def test_vif_val_split_and_training_keys():
     with tempfile.TemporaryDirectory() as tmp:
         keys = [f"g/vid_{i}" for i in range(200)]

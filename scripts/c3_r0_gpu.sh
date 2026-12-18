@@ -20,7 +20,7 @@ flock "$LOCK" bash -c "
   need_ram 2500
   nvidia-smi --query-gpu=memory.used,memory.total --format=csv
   git --no-pager log -1 --format='commit %H'
-  python -m deepvision.c3.cache --encoder vit_b16 --group vif --sample 500 --out '$CACHE'
+  python -m deepvision.c3.cache --encoder vit_b16 --group vif --sample 500 --precision fp32 --out '$CACHE'
   du -sh '$CACHE'
   python -m deepvision.c3.r0 cache --cache '$CACHE' --n 32 --out '$OUT'
   python -m deepvision.c3.r0 overfit --cache '$CACHE' --out '$OUT'

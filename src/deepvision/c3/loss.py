@@ -65,7 +65,7 @@ def c3_loss(head, tok, dct, y, pairs: dict | None, cfg: dict) -> tuple[torch.Ten
                 if r not in pairs:
                     continue
                 tv, dv, mask, w = _unpack(pairs[r])
-                ov = head(tv, dv)
+                ov = head(tv, dv, only=[r])  # the pair of branch r needs only branch r (3x less activation memory)
                 mse = pair_mse(_side(out["branch"][r], cfg), ov["branch"][r].float(), mask, w, y, cfg["pair_balance"])
                 loss = loss + cfg["lam"] * mse
                 parts[f"mse_{r}"] = float(mse.detach())

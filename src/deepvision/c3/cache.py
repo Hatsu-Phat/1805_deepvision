@@ -1,6 +1,7 @@
 """Token + DCT cache of the training sets (c3_protocol §0: training sets only; test tokens are never cached).
 
-    <out>/<encoder>/<set>/<shard>.tok.npy    (n, T, 49, 768) fp16  frozen tokens (encoder in bf16 autocast)
+    <out>/<encoder>/<set>/<shard>.tok.npy    (n, T, 49, 768) fp16  frozen tokens (encoder in fp32; --precision bf16
+                                                                   for autocast; recorded in <out>/<encoder>/encoder.json)
     <out>/<encoder>/<set>/<shard>.dct.npy    (n, T, 49, 126) fp16  F input, block grid on the JPEG grid
     <out>/<encoder>/<set>/<shard>.dct4.npy   (n, T, 49, 126) fp16  F input, grid moved by 4 px (A11; only with --dct4:
                                                                    +0.19 MiB / clip, A11 is an extension ablation)
@@ -122,18 +123,18 @@ def cache_set(name: str, out: Path, batch_fn, batch: int = 16, rclone: str = "rc
     return {"set": name, "videos": seen, "seconds": round(time.time() - t0, 1)}
 
 
-def encoder_batch_fn(encoder, device, amp: bool = True, dct4: bool = False):
+def encoder_batch_fn(encoder, device, precision: str = "fp32", dct4: bool = False):
     import torch
 
     from ..data.stream import decode_jpeg_batch
     from .dct import dct_tokens
+    from .model import encode
 
     @torch.no_grad()
     def fn(clips):
         x = decode_jpeg_batch(clips, device)
-        with torch.autocast(device.type, dtype=torch.bfloat16, enabled=amp):
-            tok = encoder(x)
-        out = {"tok": tok.float().cpu().numpy(), "dct": dct_tokens(x).cpu().numpy()}
+        tok = encode(encoder, x, precision)
+        out = {"tok": tok.cpu().numpy(), "dct": dct_tokens(x).cpu().numpy()}
         if dct4:
             out["dct4"] = dct_tokens(x, shift=4).cpu().numpy()
         return out
@@ -172,6 +173,7 @@ def main(argv=None) -> None:
     ap.add_argument("--rclone", default="rclone")
     ap.add_argument("--sample", type=int, help="cache only N label-balanced keys of --sample-from (R0), into --out")
     ap.add_argument("--sample-from", default="vif_train")
+    ap.add_argument("--precision", default="fp32", choices=["fp32", "bf16"], help="encoder compute (cache is fp16)")
     ap.add_argument("--max-home-gib", type=float, default=250.0, help="stop before a set that would pass this `du ~`")
     a = ap.parse_args(argv)
     os.environ.setdefault("HF_HOME", os.path.expanduser("~/deepvision_cache/hf"))
@@ -181,7 +183,7 @@ def main(argv=None) -> None:
         ap.error("give --sets or --group")
 
     from ..train.run import git_commit, setup_device
-    from .model import build_encoder
+    from .model import build_encoder, cache_precision
 
     device = setup_device(a.gpu_fraction)
     if device.type != "cuda":
@@ -189,8 +191,11 @@ def main(argv=None) -> None:
     enc = build_encoder(a.encoder).to(device)
     out = Path(a.out).expanduser() / a.encoder
     out.mkdir(parents=True, exist_ok=True)
-    (out / "encoder.json").write_text(json.dumps(enc.info | {"amp": "bf16", "commit": git_commit()}, indent=1))
-    fn = encoder_batch_fn(enc, device, dct4=a.dct4)
+    old = cache_precision(out)
+    if old not in ("unknown", a.precision) and any(out.glob("*/*.csv")):
+        raise RuntimeError(f"{out} holds {old} tokens; cache {a.precision} tokens into another --out")
+    (out / "encoder.json").write_text(json.dumps(enc.info | {"precision": a.precision, "commit": git_commit()}, indent=1))
+    fn = encoder_batch_fn(enc, device, a.precision, dct4=a.dct4)
     fields = ("tok", "dct", "dct4") if a.dct4 else ("tok", "dct")
     keep = sample_keys(set_index(a.sample_from, a.rclone), a.sample) if a.sample else None
     for name in sets:

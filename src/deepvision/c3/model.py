@@ -92,6 +92,29 @@ class TokenEncoder(nn.Module):
         return pool_tokens(self.patch_tokens(x)).view(b, t, TOKENS, -1)
 
 
+PRECISIONS = ("fp32", "bf16")
+
+
+def encode(enc: "TokenEncoder", x: torch.Tensor, precision: str) -> torch.Tensor:
+    """Frozen tokens in fp32 compute or bf16 autocast (R0 GPU 17/12: bf16 vs fp32 tokens rel. L2 0.026, worst token
+    cosine 0.896 -> fp32 is the default; caching is bound by Drive streaming and JPEG decoding, not the encoder)."""
+    if precision not in PRECISIONS:
+        raise ValueError(f"precision {precision!r}")
+    with torch.autocast(x.device.type, dtype=torch.bfloat16, enabled=precision == "bf16" and x.device.type == "cuda"):
+        return enc(x).float()
+
+
+def cache_precision(cache_dir) -> str:
+    """Encoder precision of a token cache (<cache>/<encoder>/encoder.json); caches of before 18/12 were bf16."""
+    from pathlib import Path
+
+    f = Path(cache_dir) / "encoder.json"
+    if not f.exists():
+        return "unknown"
+    info = json.loads(f.read_text(encoding="utf-8"))
+    return info.get("precision") or ("bf16" if info.get("amp") == "bf16" else "fp32")
+
+
 def build_encoder(name: str) -> TokenEncoder:
     if name == "vit_b16":
         import timm
@@ -230,17 +253,24 @@ class C3Head(nn.Module):
         b, t = g.shape[:2]
         return self.f(g.flatten(0, 1)).view(b, t, -1)
 
-    def forward(self, tok: torch.Tensor | None, dct: torch.Tensor | None) -> dict:
+    def forward(self, tok: torch.Tensor | None, dct: torch.Tensor | None, only=None) -> dict:
+        """only: compute just these branches (pair term of one branch: its pair needs nothing else); the fused
+        logit is then None. Same values as the full forward for the branches computed."""
+        todo = list(self.branches) if only is None else [r for r in self.branches if r in set(only)]
+        if only is not None and set(only) - set(self.branches):
+            raise ValueError(f"branches {sorted(set(only) - set(self.branches))} not in the head")
         z = {}
-        if {"S", "T"} & set(self.branches):
+        if {"S", "T"} & set(todo):
             h = self.stem(tok.float())
-            if "S" in self.branches:
+            if "S" in todo:
                 z["S"] = self.s_frames(h).mean(1)
-            if "T" in self.branches:
+            if "T" in todo:
                 z["T"] = self.t_cells(h).mean(1)
-        if "F" in self.branches:
+        if "F" in todo:
             z["F"] = self.f_frames(dct.float()).mean(1)
-        branch = {r: self.out[r](z[r]).squeeze(-1) for r in self.branches}
+        branch = {r: self.out[r](z[r]).squeeze(-1) for r in todo}
+        if len(todo) < len(self.branches):
+            return {"logit": None, "branch": branch}
         weights = torch.softmax(self.w, 0)
         logit = sum(weights[i] * branch[r] for i, r in enumerate(self.branches))
         return {"logit": logit, "branch": branch}

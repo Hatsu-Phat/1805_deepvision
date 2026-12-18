@@ -121,13 +121,22 @@ def finalize_eval_gate(run_dirs: dict[str, Path], view: str) -> None:
         dump_json(final, d / "final.json")
 
 
-def heads_batch_fn(run_dirs: dict[str, Path], encoder_name: str, device):
+def run_precision(run_dirs: dict[str, Path]) -> str:
+    """Encoder precision the heads were trained on (their token cache); one encoder pass serves all, so it must agree."""
+    got = {json.loads((d / "final.json").read_text(encoding="utf-8"))["data"].get("encoder_precision", "bf16")
+           for d in run_dirs.values()}
+    if len(got) != 1 or got & {"unknown"}:
+        raise RuntimeError(f"runs trained on token caches of precision {sorted(got)}: score them separately")
+    return got.pop()
+
+
+def heads_batch_fn(run_dirs: dict[str, Path], encoder_name: str, device, precision: str = "fp32"):
     """Factory for score_set: one encoder, the best head of every asked run."""
     import torch
 
     from ..data.stream import decode_jpeg_batch
     from .dct import dct_tokens
-    from .model import C3Head, build_encoder
+    from .model import C3Head, build_encoder, encode
 
     enc = build_encoder(encoder_name).to(device)
     loaded: dict = {}
@@ -144,9 +153,7 @@ def heads_batch_fn(run_dirs: dict[str, Path], encoder_name: str, device):
         @torch.no_grad()
         def fn(clips):
             x = decode_jpeg_batch(clips, device)
-            with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
-                tok = enc(x)
-            tok = tok.half().float()  # the precision the heads were trained on (fp16 cache)
+            tok = encode(enc, x, precision).half().float()  # as the heads were trained (fp16 cache of these tokens)
             dct = {s: dct_tokens(x, s).half().float() for s in {sh for _, sh in loaded.values()}}
             res = {}
             for run in need:
@@ -184,7 +191,9 @@ def main(argv=None) -> None:
         raise SystemExit("no finished run")
     branches = {r: json.loads((d / "final.json").read_text(encoding="utf-8"))["head_cfg"]["branches"]
                 for r, d in run_dirs.items()}
-    build = heads_batch_fn(run_dirs, a.encoder, device)
+    precision = run_precision(run_dirs)
+    logging.getLogger("deepvision").info("encoder precision %s (from the training caches)", precision)
+    build = heads_batch_fn(run_dirs, a.encoder, device, precision)
     out = root / "c3_scores" / a.encoder
     for name in a.sets:
         table = score_set(name, branches, out, build, a.batch, a.rclone)
