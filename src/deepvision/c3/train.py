@@ -2,7 +2,8 @@
 
     AdamW lr 3e-4 (grid {1e-4, 3e-4} at C3), weight decay 0.05, betas (0.9, 0.999); batch 32 clips; linear warm-up 1
     epoch then cosine to 1 % of the peak at max_epochs (100); epochs past max_epochs (+50 % rule) stay at that floor
-    and the schedule never restarts; gradient clipping at norm 1.0; fp32 head (tokens were made in bf16, stored fp16);
+    and the schedule never restarts; gradient clipping at norm 1.0; fp32 head (tokens: encoder in fp32 by
+    default, stored fp16; the cache's precision is recorded as data.encoder_precision in final.json);
     no augmentation (tokens are cached, a flip would need its own cache);
     loss.py: beta 0.5, lambda 0.3 (grid {0.1, 0.3, 1.0} at C3), pairs drawn by data.PairSampler;
     early stopping: patience 5 on validation AUROC, at least 10 epochs; checkpoint = best validation AUROC.
