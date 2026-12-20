@@ -21,6 +21,7 @@ VAR_T1 = f"{DRIVE}/c3var_c2v3c23s_v1"
 TRAIN_VARIANTS = ("r480", "r320", "fpsrep", "cut", "crf18")
 EVAL_VARIANTS = ("orig", "reenc", "crf28", "crf33", "r240", "blur1", "jpeg60", "lanczos320")
 PAIR_POOLS = {"S": ("r480", "r320"), "T": ("fpsrep", "cut"), "F": ("r480", "r320", "crf18")}
+G_POOL = ("r480", "r320")  # branch G (CLS): same downscale pairs as S; only in the pools of heads with G
 VAL_FRAC = 0.10
 
 SETS = {
@@ -59,6 +60,13 @@ ABLATIONS = {
     "A10a": {"head": {"mixer": "conv"}},
     "A10b": {"head": {"mixer": "none"}},
     "A11": {"dct_shift": 4},
+    # with the global branch G (approved 20/12, c3_protocol "Nhánh G"); B0 = S + T + F + G, A0 = B0 without G
+    "B0": {"head": {"branches": ["S", "T", "F", "G"]}},
+    "B1": {"head": {"branches": ["G"]}},
+    "B2": {"head": {"branches": ["T", "F", "G"]}},
+    "B3": {"head": {"branches": ["S", "F", "G"]}},
+    "B4": {"head": {"branches": ["S", "T", "G"]}},
+    "B7": {"head": {"branches": ["S", "T", "F", "G"]}, "loss": {"inv": "none", "lam": 0.0}},
 }
 CORE = ("A0", "A1", "A2", "A3", "A7", "A8", "A9")
 
@@ -73,12 +81,14 @@ def ablation_config(name: str, base: dict) -> dict:
     return cfg
 
 
-def pair_pools(role_swap: bool = False, inv: str = "branch") -> dict[str, tuple[str, ...]]:
+def pair_pools(role_swap: bool = False, inv: str = "branch", with_g: bool = False) -> dict[str, tuple[str, ...]]:
     if inv == "fused":
         return {"fused": TRAIN_VARIANTS}
     pools = dict(PAIR_POOLS)
     if role_swap:  # A9: S gets the frame-rate / length pairs, T the downscale pairs
         pools["S"], pools["T"] = PAIR_POOLS["T"], PAIR_POOLS["S"]
+    if with_g:
+        pools["G"] = G_POOL
     return pools
 
 
@@ -118,9 +128,9 @@ def videos(name: str, shards: list[str] | None = None, index: pd.DataFrame | Non
 # ------------------------------------------------------------------------------------------------ cache reader
 class CacheSet:
     """Cached tokens of one set: <dir>/<shard>.csv (written last) + <shard>.tok.npy (n, T, 49, D) fp16 +
-    <shard>.dct.npy / <shard>.dct4.npy (n, T, 49, 126) fp16, opened as memory maps."""
+    <shard>.dct.npy / <shard>.dct4.npy (n, T, 49, 126) fp16 + <shard>.cls.npy (n, T, D) fp16, opened as memory maps."""
 
-    FIELDS = ("tok", "dct", "dct4")
+    FIELDS = ("tok", "dct", "dct4", "cls")
 
     def __init__(self, path: Path):
         self.path = Path(path)
@@ -151,6 +161,11 @@ class CacheSet:
         """Rows of `keys` (all present) stacked, fp16."""
         return np.stack([self.arrays[s][field][r] for s, r in (self.pos[k] for k in keys)])
 
+    def tokens(self, keys: list[str], with_cls: bool = False) -> np.ndarray:
+        """(n, T, 49, D), or (n, T, 50, D) with the CLS as the last token (input of a head with branch G)."""
+        tok = self.get(keys, "tok")
+        return np.concatenate([tok, self.get(keys, "cls")[:, :, None]], 2) if with_cls else tok
+
 
 GEN_WEIGHT_CAP = 3.0
 
@@ -177,7 +192,8 @@ class PairSampler:
     cached for that clip; order and draws depend only on (seed, epoch)."""
 
     def __init__(self, orig: CacheSet, variants: dict[str, CacheSet], keys: list[str], pools: dict, dct_field="dct",
-                 gen_balance: bool = True, gen_cap: float = GEN_WEIGHT_CAP):
+                 gen_balance: bool = True, gen_cap: float = GEN_WEIGHT_CAP, with_cls: bool = False):
+        self.with_cls = with_cls
         self.orig, self.variants, self.keys = orig, variants, list(keys)
         self.pools, self.dct_field = pools, dct_field
         meta = orig.meta.set_index("key").loc[self.keys]
@@ -204,13 +220,13 @@ class PairSampler:
 
     def gather(self, keys: list[str], chosen: list[str | None]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """(tok, dct, mask) of the chosen variants; rows without a pair hold the original clip."""
-        tok = self.orig.get(keys, "tok").copy()
+        tok = self.orig.tokens(keys, self.with_cls)
         dct = self.orig.get(keys, self.dct_field).copy()
         mask = np.array([c is not None for c in chosen])
         for v in {c for c in chosen if c}:
             rows = [i for i, c in enumerate(chosen) if c == v]
             sub = [keys[i] for i in rows]
-            tok[rows] = self.variants[v].get(sub, "tok")
+            tok[rows] = self.variants[v].tokens(sub, self.with_cls)
             dct[rows] = self.variants[v].get(sub, self.dct_field)
         return tok, dct, mask
 
@@ -220,11 +236,12 @@ class PairSampler:
             idx = order[i:i + batch]
             keys = [self.keys[j] for j in idx]
             pairs = {}
-            for pi, (p, pool) in enumerate(sorted(self.pools.items())):
+            for pi, (p, pool) in enumerate(sorted(self.pools.items(), key=lambda i: (i[0] == "G", i[0]))):
+                # G last: the draws of S, T and F are the same with and without it
                 rng = np.random.default_rng([seed, epoch, step, pi])
                 tok, dct, mask = self.gather(keys, self.draw(keys, pool, rng))
                 pairs[p] = (tok, dct, mask, np.where(mask, self.row_weight[p][idx], 0.0).astype(np.float32))
-            yield {"keys": keys, "tok": self.orig.get(keys, "tok"), "dct": self.orig.get(keys, self.dct_field),
+            yield {"keys": keys, "tok": self.orig.tokens(keys, self.with_cls), "dct": self.orig.get(keys, self.dct_field),
                    "y": self.labels[idx], "pairs": pairs}
 
 

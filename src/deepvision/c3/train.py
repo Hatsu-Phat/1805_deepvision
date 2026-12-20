@@ -32,6 +32,7 @@ import torch
 
 from ..encsel.metrics import bacc_threshold, dump_json, epoch_control, mauroc
 from ..eval.metrics import auroc
+from ..features.heads import feature_stats
 from ..train.checkpoint import atomic_save
 from ..train.loop import cosine_schedule
 from ..train.run import prepare_run, set_seed
@@ -78,6 +79,7 @@ class Data:
     def __init__(self, cache: Path, train_on: str, cfg: dict):
         orig_name = "vif_train" if train_on == "vif" else "aigvd_train"
         self.dct_field = "dct4" if cfg.get("dct_shift") else "dct"
+        self.with_cls = "G" in cfg["head"].get("branches", [])
         orig = CacheSet(cache / orig_name)
         if self.dct_field not in orig.arrays[0]:
             raise RuntimeError(f"{orig_name}: no cached {self.dct_field}; cache it with --dct4 for A11")
@@ -85,16 +87,22 @@ class Data:
                     if (cache / f"{orig_name}_{v}").is_dir() and any((cache / f"{orig_name}_{v}").glob("*.csv"))}
         train_keys, val_keys = training_keys(orig, train_on)
         val_set = orig if train_on == "vif" else CacheSet(cache / "aigvd_val")
+        if self.with_cls:
+            for n, c in {orig_name: orig, "val": val_set, **variants}.items():
+                if any("cls" not in a for a in c.arrays):
+                    raise RuntimeError(f"{n}: no cached CLS for branch G; run deepvision.c3.cache again to add it")
+            self.g_stats = cls_stats(orig, train_keys)
         if train_on != "vif":
             val_keys = list(val_set.meta["key"])
         overlap = set(train_keys) & set(val_keys)
         if overlap:
             raise RuntimeError(f"{len(overlap)} keys both in train and val")
-        pools = pair_pools(cfg.get("role_swap", False), cfg["loss"]["inv"])
+        pools = pair_pools(cfg.get("role_swap", False), cfg["loss"]["inv"], self.with_cls)
         if cfg["loss"]["inv"] == "none":
             pools = {}
         self.sampler = PairSampler(orig, variants, train_keys, pools, self.dct_field,
-                                   gen_balance=cfg["loss"].get("pair_balance", True))
+                                   gen_balance=cfg["loss"].get("pair_balance", True),
+                                   with_cls=self.with_cls)
         self.val_meta = val_set.meta.set_index("key").loc[val_keys].reset_index()[["key", "video_id", "label", "generator"]]
         self.val_set, self.val_keys = val_set, val_keys
         self.info = {"train_set": orig_name, "train_videos": len(train_keys), "val_videos": len(val_keys),
@@ -104,13 +112,19 @@ class Data:
                      "dct_field": self.dct_field}
 
 
+def cls_stats(orig: CacheSet, keys: list[str], chunk: int = 512) -> tuple[torch.Tensor, torch.Tensor]:
+    """Mean / std of the video-level CLS (mean over frames) over the training videos, as encsel.probe."""
+    x = [orig.get(keys[i:i + chunk], "cls").astype(np.float32).mean(1) for i in range(0, len(keys), chunk)]
+    return feature_stats(torch.from_numpy(np.concatenate(x)))
+
+
 @torch.no_grad()
 def predict(head, store: CacheSet, keys: list[str], dct_field: str, device, batch: int = 128) -> dict[str, np.ndarray]:
     head.eval()
     out = {"logit": []} | {r: [] for r in head.branches}
     for i in range(0, len(keys), batch):
         k = keys[i:i + batch]
-        o = head(to_dev(store.get(k, "tok"), device), to_dev(store.get(k, dct_field), device))
+        o = head(to_dev(store.tokens(k, "G" in head.branches), device), to_dev(store.get(k, dct_field), device))
         out["logit"].append(o["logit"].float().cpu())
         for r in head.branches:
             out[r].append(o["branch"][r].float().cpu())
@@ -214,6 +228,8 @@ def run_one(encoder: str, train_on: str, cfg: dict, seed: int, cache: Path, runs
     data = data or Data(cache / encoder, train_on, cfg)
     LOG.info("data %s", json.dumps(data.info))
     head = build_head(cfg, seed)
+    if data.with_cls:
+        head.set_g_stats(*data.g_stats)
     t0 = time.time()
     try:
         progress = fit(head, data, cfg, seed, run_dir, device)

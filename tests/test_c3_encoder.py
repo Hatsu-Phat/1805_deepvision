@@ -52,6 +52,13 @@ def check(name: str) -> None:
         full = full.float().cpu().view(-1, 7, 2, 7, 2, 768).mean((2, 4)).reshape(2, 3, 49, 768)
         with torch.autocast(DEVICE.type, dtype=torch.bfloat16, enabled=DEVICE.type == "cuda"):
             tok_bf = enc(x.to(DEVICE)).float().cpu()
+    with torch.no_grad():  # the CLS of branch G = the feature of the frozen probe (timm model(x) / CLIP pooler_output)
+        both = enc(x.to(DEVICE), with_cls=True).float().cpu()
+        ref_in = ref.to(DEVICE)
+        cls = enc.model(ref_in) if name == "vit_b16" else enc.model(pixel_values=ref_in).pooler_output
+    assert both.shape == (2, 3, 50, 768) and torch.equal(both[:, :, :49], tok)
+    d_cls = float((both[:, :, 49].flatten(0, 1) - cls.float().cpu()).abs().max())
+    assert d_cls < 1e-4, (name, "cls", d_cls)
     d_tok = float((tok - full).abs().max())
     assert d_tok < 1e-4, (name, "tokens", d_tok)
     rel = float((tok_bf - tok).norm() / tok.norm())

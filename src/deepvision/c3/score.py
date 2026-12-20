@@ -153,7 +153,7 @@ def heads_batch_fn(run_dirs: dict[str, Path], encoder_name: str, device, precisi
         @torch.no_grad()
         def fn(clips):
             x = decode_jpeg_batch(clips, device)
-            tok = encode(enc, x, precision).half().float()  # as the heads were trained (fp16 cache of these tokens)
+            tok = encode(enc, x, precision, with_cls=True).half().float()  # as the heads were trained (fp16 cache of these tokens)
             dct = {s: dct_tokens(x, s).half().float() for s in {sh for _, sh in loaded.values()}}
             res = {}
             for run in need:

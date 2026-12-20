@@ -11,9 +11,11 @@ C3Head(tok (B, T, 49, 768), dct (B, T, 49, 126)) -> {"logit": (B,), "branch": {r
   S      per frame [CLS_S + 49 tokens] + learned 2D pos -> 2 pre-LN blocks -> CLS, mean over frames
   T      per grid cell [CLS_T + T tokens] + learned time pos (T <= 16) -> 2 blocks -> CLS, mean over 49 cells
   F      Linear 126 -> 256 + LN -> own residual DWConv -> per frame like S (own weights) -> mean over frames
-  logit_r = Linear(LN(z_r)); logit = sum_r softmax(w)_r logit_r, w in R^|branches| initialised to 0
+  G      (approved 20/12) encoder CLS, mean over frames -> the frozen probe's head: standardise with training statistics
+         -> Linear 768 -> 512, GELU, dropout 0.5 -> Linear 512 -> 1. Its input travels as the 50th token of tok.
+  logit_r = Linear(LN(z_r)) (S, T, F); logit = sum_r softmax(w)_r logit_r, w in R^|branches| initialised to 0
 Blocks: 4 heads, FFN 512 (GELU), dropout 0.1 after attention and in the FFN, attention-weight dropout 0.
-Flags: branches (A1-A6), mixer "dw" | "conv" | "none" (A10). A11 (DCT shift) is a property of the DCT input.
+Flags: branches (A1-A6, B0-B4), mixer "dw" | "conv" | "none" (A10). A11 (DCT shift) is a property of the DCT input.
 """
 from __future__ import annotations
 
@@ -24,6 +26,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from ..features.encoders import Normalize
+from ..features.heads import Standardize
 
 GRID_IN, GRID = 14, 7
 TOKENS = GRID * GRID
@@ -35,6 +38,7 @@ SPECS = {
 }
 DEFAULTS = {"dim": 256, "layers": 2, "heads": 4, "ffn": 512, "dropout": 0.1, "attn_dropout": 0.0,
             "branches": ["S", "T", "F"], "mixer": "dw", "in_dim": 768, "dct_dim": 126}
+G_DEFAULTS = {"g_hidden": 512, "g_dropout": 0.5}  # = encsel.probe CFG; stored in the config of heads with G only
 
 
 # ------------------------------------------------------------------------------------------------ encoder
@@ -76,32 +80,38 @@ class TokenEncoder(nn.Module):
     def train(self, mode: bool = True):  # stays in eval mode whatever the caller asks
         return super().train(False)
 
-    def patch_tokens(self, x: torch.Tensor) -> torch.Tensor:
-        """normalised (N, 3, 224, 224) -> (N, 196, D)."""
+    def all_tokens(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """normalised (N, 3, 224, 224) -> patch tokens (N, 196, D), CLS (N, D); both after the final LayerNorm."""
         if self.name == "vit_b16":
             out = self.model.forward_features(x)
-            return out[:, self.model.num_prefix_tokens:]
-        out = self.model(pixel_values=x).last_hidden_state
-        return self.model.post_layernorm(out[:, 1:])
+            return out[:, self.model.num_prefix_tokens:], out[:, 0]
+        out = self.model.post_layernorm(self.model(pixel_values=x).last_hidden_state)
+        return out[:, 1:], out[:, 0]
+
+    def patch_tokens(self, x: torch.Tensor) -> torch.Tensor:
+        return self.all_tokens(x)[0]
 
     @torch.no_grad()
-    def forward(self, frames: torch.Tensor) -> torch.Tensor:
-        """uint8 (B, T, 3, 224, 224) -> (B, T, 49, D) in the encoder's compute dtype."""
+    def forward(self, frames: torch.Tensor, with_cls: bool = False) -> torch.Tensor:
+        """uint8 (B, T, 3, 224, 224) -> (B, T, 49, D), or (B, T, 50, D) with the CLS last; encoder's compute dtype."""
         b, t = frames.shape[:2]
-        x = self.norm(frames.flatten(0, 1))
-        return pool_tokens(self.patch_tokens(x)).view(b, t, TOKENS, -1)
+        patch, cls = self.all_tokens(self.norm(frames.flatten(0, 1)))
+        tok = pool_tokens(patch)
+        if with_cls:
+            tok = torch.cat([tok, cls[:, None].to(tok.dtype)], 1)
+        return tok.view(b, t, tok.shape[1], -1)
 
 
 PRECISIONS = ("fp32", "bf16")
 
 
-def encode(enc: "TokenEncoder", x: torch.Tensor, precision: str) -> torch.Tensor:
+def encode(enc: "TokenEncoder", x: torch.Tensor, precision: str, with_cls: bool = False) -> torch.Tensor:
     """Frozen tokens in fp32 compute or bf16 autocast (R0 GPU 17/12: bf16 vs fp32 tokens rel. L2 0.026, worst token
     cosine 0.896 -> fp32 is the default; caching is bound by Drive streaming and JPEG decoding, not the encoder)."""
     if precision not in PRECISIONS:
         raise ValueError(f"precision {precision!r}")
     with torch.autocast(x.device.type, dtype=torch.bfloat16, enabled=precision == "bf16" and x.device.type == "cuda"):
-        return enc(x).float()
+        return (enc(x, with_cls=True) if with_cls else enc(x)).float()
 
 
 def cache_precision(cache_dir) -> str:
@@ -220,9 +230,11 @@ class C3Head(nn.Module):
     def __init__(self, **overrides):
         super().__init__()
         cfg = DEFAULTS | overrides
-        self.cfg = cfg
         self.branches = list(cfg["branches"])
-        if not self.branches or set(self.branches) - {"S", "T", "F"}:
+        if "G" in self.branches:
+            cfg = G_DEFAULTS | cfg
+        self.cfg = cfg
+        if not self.branches or set(self.branches) - {"S", "T", "F", "G"}:
             raise ValueError(f"branches {self.branches}")
         d = cfg["dim"]
         if {"S", "T"} & set(self.branches):
@@ -234,7 +246,11 @@ class C3Head(nn.Module):
         if "F" in self.branches:
             self.f_stem = Stem(cfg["dct_dim"], d, cfg["mixer"])
             self.f = SeqBranch(cfg, TOKENS)
-        self.out = nn.ModuleDict({r: nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 1)) for r in self.branches})
+        if "G" in self.branches:
+            self.g_std = Standardize(torch.zeros(cfg["in_dim"]), torch.ones(cfg["in_dim"]))
+            self.g = nn.Sequential(nn.Linear(cfg["in_dim"], cfg["g_hidden"]), nn.GELU(), nn.Dropout(cfg["g_dropout"]))
+        self.out = nn.ModuleDict({r: nn.Linear(cfg["g_hidden"], 1) if r == "G" else
+                                  nn.Sequential(nn.LayerNorm(d), nn.Linear(d, 1)) for r in self.branches})
         self.w = nn.Parameter(torch.zeros(len(self.branches)))
 
     # per-unit outputs (used by the mask tests)
@@ -253,6 +269,10 @@ class C3Head(nn.Module):
         b, t = g.shape[:2]
         return self.f(g.flatten(0, 1)).view(b, t, -1)
 
+    def set_g_stats(self, mean: torch.Tensor, std: torch.Tensor) -> None:
+        """Mean / std of the video-level CLS over the training videos (buffers: saved with the head)."""
+        self.g_std = Standardize(mean, std).to(self.w.device)
+
     def forward(self, tok: torch.Tensor | None, dct: torch.Tensor | None, only=None) -> dict:
         """only: compute just these branches (pair term of one branch: its pair needs nothing else); the fused
         logit is then None. Same values as the full forward for the branches computed."""
@@ -260,6 +280,12 @@ class C3Head(nn.Module):
         if only is not None and set(only) - set(self.branches):
             raise ValueError(f"branches {sorted(set(only) - set(self.branches))} not in the head")
         z = {}
+        if "G" in todo:
+            if tok.shape[2] != TOKENS + 1:
+                raise ValueError(f"branch G needs {TOKENS + 1} tokens (CLS last), got {tok.shape[2]}")
+            z["G"] = self.g(self.g_std(tok[:, :, TOKENS].float().mean(1)))
+        if tok is not None:
+            tok = tok[:, :, :TOKENS]  # S and T never see the CLS
         if {"S", "T"} & set(todo):
             h = self.stem(tok.float())
             if "S" in todo:
@@ -288,12 +314,12 @@ def block_params(head: C3Head) -> dict[str, int]:
 
 def describe(head: C3Head, t: int = 16) -> str:
     """Shapes of every stage for one clip, printed from the built model (R0 §7.1)."""
-    tok, dct = torch.zeros(1, t, TOKENS, head.cfg["in_dim"]), torch.zeros(1, t, TOKENS, head.cfg["dct_dim"])
+    tok, dct = torch.zeros(1, t, TOKENS + ("G" in head.branches), head.cfg["in_dim"]), torch.zeros(1, t, TOKENS, head.cfg["dct_dim"])
     lines = [f"config {json.dumps(head.cfg)}", f"input tok {tuple(tok.shape)} dct {tuple(dct.shape)}"]
     head.eval()
     with torch.no_grad():
         if hasattr(head, "stem"):
-            h = head.stem(tok)
+            h = head.stem(tok[:, :, :TOKENS])
             lines.append(f"stem -> {tuple(h.shape)}")
             if "S" in head.branches:
                 lines.append(f"S per frame CLS {tuple(head.s_frames(h).shape)} -> mean over frames")
@@ -301,6 +327,8 @@ def describe(head: C3Head, t: int = 16) -> str:
                 lines.append(f"T per cell CLS {tuple(head.t_cells(h).shape)} -> mean over 49 cells")
         if "F" in head.branches:
             lines.append(f"F stem -> {tuple(head.f_stem(dct).shape)}, per frame CLS {tuple(head.f_frames(dct).shape)}")
+        if "G" in head.branches:
+            lines.append(f"G mean CLS (1, {head.cfg['in_dim']}) -> {tuple(head.g(head.g_std(tok[:, :, TOKENS].mean(1))).shape)}")
         out = head(tok, dct)
     lines.append(f"logit {tuple(out['logit'].shape)}; branch logits {list(out['branch'])}; "
                  f"weights softmax({head.w.detach().tolist()})")

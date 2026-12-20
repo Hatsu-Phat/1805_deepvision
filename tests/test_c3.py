@@ -18,7 +18,7 @@ from deepvision.c3.data import (ABLATIONS, CORE, PAIR_POOLS, CacheSet, PairSampl
 from deepvision.c3.dct import block_dct, dct_matrix, dct_tokens, inverse_block_dct, luma
 from deepvision.c3.loss import c3_loss, pair_mse
 from deepvision.c3.model import C3Head, Mixer, TokenEncoder, block_params, describe, param_hash, pool_tokens
-from deepvision.c3.train import BASE, Data, build_head, fit, run_config
+from deepvision.c3.train import BASE, Data, build_head, cls_stats, fit, predict, run_config
 from deepvision.eval.metrics import auroc
 
 D_IN = 32  # small encoder width for speed; the real one is 768 (checked in test_param_counts)
@@ -72,6 +72,8 @@ def test_ablation_heads():
         cfg = run_config(name)
         head = C3Head(**(cfg["head"] | {"in_dim": D_IN}))
         tok, dct = _inputs()
+        if "G" in head.branches:
+            tok = torch.cat([tok, tok[:, :, :1]], 2)
         out = head(tok, dct)
         assert set(out["branch"]) == set(head.branches)
     assert set(run_config("A1")["head"]["branches"]) == {"T", "F"}
@@ -601,3 +603,145 @@ def test_fit_resume_and_final_files():
         a7["opt"] = cfg["opt"]
         d7 = Data(root / "cache", "vif", a7)
         assert d7.info["pair_pools"] == {}
+
+
+# ------------------------------------------------------------------------------------------------ branch G (CLS)
+def _with_cls(tok, seed=9):
+    g = torch.Generator().manual_seed(seed)
+    return torch.cat([tok, torch.randn(*tok.shape[:2], 1, tok.shape[-1], generator=g)], 2)
+
+
+def test_g_branch_is_the_probe_and_isolated():
+    from deepvision.features.heads import build_head as probe_head
+
+    tok, dct = _inputs()
+    tc = _with_cls(tok)
+    head = _head(branches=["S", "T", "F", "G"])
+    mean, std = torch.randn(D_IN), torch.rand(D_IN) + 0.5
+    head.set_g_stats(mean, std)
+    with torch.no_grad():
+        a = head(tc, dct)
+        t2 = tc.clone()
+        t2[:, :, 49] += 1.0  # only the CLS: only G moves
+        b = head(t2, dct)
+        t3 = tc.clone()
+        t3[:, :, :49] += torch.randn(49, D_IN)  # only the patch tokens: G stays
+        c = head(t3, dct)
+        assert all(torch.equal(a["branch"][r], b["branch"][r]) for r in "STF")
+        assert not torch.allclose(a["branch"]["G"], b["branch"]["G"]) and torch.equal(a["branch"]["G"], c["branch"]["G"])
+        assert torch.allclose(head(tc, None, only=["G"])["branch"]["G"], a["branch"]["G"])
+        probe = probe_head("mlp", D_IN, mean, std).eval()  # same structure: the probe's weights give the same logit
+        probe[1][0].load_state_dict(head.g[0].state_dict())
+        probe[1][3].load_state_dict(head.out["G"].state_dict())
+        assert torch.allclose(probe(tc[:, :, 49].mean(1)), a["branch"]["G"], atol=1e-6)
+        again = _head(branches=["S", "T", "F", "G"])  # the statistics travel with the checkpoint
+        again.load_state_dict(head.state_dict())
+        assert torch.equal(again(tc, dct)["logit"], a["logit"])
+    try:
+        head(tok, dct)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("G accepted 49 tokens")
+
+
+def test_heads_without_g_ignore_the_cls():
+    tok, dct = _inputs()
+    head = _head()
+    with torch.no_grad():
+        assert torch.equal(head(tok, dct)["logit"], head(_with_cls(tok), dct)["logit"])
+    assert "g_hidden" not in head.cfg and not any(k.startswith("g") for k in head.state_dict())
+    assert pair_pools() == PAIR_POOLS and pair_pools(with_g=True)["G"] == ("r480", "r320")
+    assert run_config("B7")["loss"]["inv"] == "none" and run_config("B0")["loss"] == run_config("A0")["loss"]
+
+
+def test_g_param_count():
+    p, a = block_params(C3Head(branches=["S", "T", "F", "G"])), block_params(C3Head())
+    assert p["g"] == 768 * 512 + 512 and p["out"] - a["out"] == 513
+    assert p["total"] - a["total"] == p["g"] + 513 + 1 and "G mean CLS" in describe(C3Head(branches=["S", "T", "F", "G"]))
+
+
+def test_cls_added_to_an_existing_cache():
+    keys, lab = _keys(5)
+    index = pd.DataFrame({"key": keys, "video_id": [k.split("/")[1] for k in keys], "label": [lab[k] for k in keys],
+                          "shard": "vif_train-00000.tar", "n_frames": 16})
+    order, shift = [list(keys)], [0.0]
+
+    def fake_videos(name, shards, index, streams, rclone, keep=None):
+        for k in order[0]:
+            yield {"key": k, "video_id": k.split("/")[1], "label": lab[k], "generator": k.split("/")[0],
+                   "n_valid": 16, "frames": [int(k.split("_")[-1])] * 16, "shard": "vif_train-00000.tar"}
+
+    def fn(clips):
+        v = np.array([c[0] for c in clips], np.float32)
+        return {"tok": np.broadcast_to(v[:, None, None, None] + shift[0], (len(v), 16, 49, 8)).copy(),
+                "cls": np.broadcast_to(10 * v[:, None, None], (len(v), 16, 8)).copy(),
+                "dct": np.zeros((len(v), 16, 49, 126), np.float32)}
+
+    saved = (c3cache.set_index, c3cache.set_spec, c3cache.videos)
+    c3cache.set_index, c3cache.set_spec = (lambda name, rclone="rclone": index), (lambda name: ("root", "vif_train", 16))
+    c3cache.videos = fake_videos
+    full = ("tok", "dct", "cls")
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            out, d = Path(tmp), Path(tmp) / "vif_train"
+            c3cache.cache_set("vif_train", out, fn, batch=2)
+            before = {f.name: f.read_bytes() for f in d.iterdir()}
+            order[0] = keys[::-1]  # another stream order: rows follow the csv
+            shift[0] = 0.5  # other tokens than the cached ones: refused, nothing written
+            try:
+                c3cache.cache_set("vif_train", out, fn, batch=2, fields=full)
+            except RuntimeError as e:
+                assert "differs" in str(e)
+            else:
+                raise AssertionError("wrong tokens accepted")
+            assert not (d / "vif_train-00000.cls.npy").exists()
+            shift[0] = 0.0
+            c3cache.cache_set("vif_train", out, fn, batch=2, fields=full)
+            assert all((d / n).read_bytes() == b for n, b in before.items())
+            cs = CacheSet(d)
+            assert cs.get(keys, "cls")[:, 3, 0].tolist() == [0, 10, 20, 30, 40]
+            t = cs.tokens(["gen/v_3"], True)
+            assert t.shape == (1, 16, 50, 8) and t[0, 0, 48, 0] == 3 and t[0, 0, 49, 0] == 30
+            assert cs.tokens(["gen/v_3"]).shape == (1, 16, 49, 8)
+        with tempfile.TemporaryDirectory() as tmp:  # a new cache holds the CLS from the start
+            c3cache.cache_set("vif_train", Path(tmp), fn, batch=2, fields=full)
+            assert CacheSet(Path(tmp) / "vif_train").get(["gen/v_3"], "cls")[0, 0, 0] == 30
+    finally:
+        c3cache.set_index, c3cache.set_spec, c3cache.videos = saved
+
+
+def test_g_training_end_to_end():
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        _toy_cache(root / "cache")
+        cfg = run_config("B0")
+        cfg["opt"] = cfg["opt"] | {"batch": 16, "max_epochs": 2, "min_epochs": 1, "lr": 1e-3}
+        try:
+            Data(root / "cache", "vif", cfg)
+        except RuntimeError as e:
+            assert "CLS" in str(e)
+        else:
+            raise AssertionError("G trained without cached CLS")
+        rng = np.random.default_rng(1)
+        for f in (root / "cache").glob("*/*.tok.npy"):
+            np.save(str(f).replace(".tok.", ".cls."), (np.load(f).mean(2) + 2 * rng.normal(size=D_IN)).astype(np.float16))
+        data = Data(root / "cache", "vif", cfg)
+        base = Data(root / "cache", "vif", run_config("A0"))
+        assert data.info["pair_pools"]["G"] == ["r480", "r320"] and "G" not in base.info["pair_pools"]
+        for x, z in zip(data.sampler.epoch(8, 0, 1), base.sampler.epoch(8, 0, 1)):  # S, T, F draws do not change
+            assert x["keys"] == z["keys"] and x["tok"].shape[2] == 50 and z["tok"].shape[2] == 49
+            assert all(np.array_equal(x["pairs"][p][0][:, :, :49], z["pairs"][p][0]) for p in "STF")
+        cls = data.sampler.orig.get(data.sampler.keys, "cls").astype(np.float64).mean(1)  # training videos only
+        m, s = cls_stats(data.sampler.orig, data.sampler.keys, chunk=7)
+        assert np.allclose(m.numpy(), cls.mean(0), atol=1e-5) and np.allclose(s.numpy(), cls.std(0), atol=1e-4)
+        head = build_head(cfg, 0, D_IN)
+        head.set_g_stats(*data.g_stats)
+        w0 = head.g[0].weight.detach().clone()
+        run = root / "run"
+        (run / "ckpt").mkdir(parents=True)
+        fit(head, data, cfg, 0, run, torch.device("cpu"), stop_after_epoch=2)
+        rec = [json.loads(l) for l in open(run / "metrics.jsonl")]
+        assert all(math.isfinite(r["mse_G"]) and len(r["w"]) == 4 for r in rec) and not torch.equal(w0, head.g[0].weight)
+        assert torch.allclose(head.g_std.mean, m.float())  # statistics are buffers, not trained
+        assert set(predict(head, data.val_set, data.val_keys, "dct", torch.device("cpu"))) == {"logit", *"STFG"}

@@ -5,6 +5,9 @@
     <out>/<encoder>/<set>/<shard>.dct.npy    (n, T, 49, 126) fp16  F input, block grid on the JPEG grid
     <out>/<encoder>/<set>/<shard>.dct4.npy   (n, T, 49, 126) fp16  F input, grid moved by 4 px (A11; only with --dct4:
                                                                    +0.19 MiB / clip, A11 is an extension ablation)
+    <out>/<encoder>/<set>/<shard>.cls.npy    (n, T, 768)     fp16  CLS after the final LayerNorm (branch G, 20/12). Shards
+                                                                   cached before have none: running the same command
+                                                                   again adds it and leaves their other files untouched
     <out>/<encoder>/<set>/<shard>.csv        key, video_id, label, generator, n_valid  (written LAST = shard done)
 The arrays are written into memory maps as the shard streams in (a 3000-clip shard is 3.5 GiB of tokens, more than
 the 4 GiB container RAM), so memory stays at one batch. A shard whose csv exists and lists the index keys is skipped:
@@ -53,7 +56,8 @@ class ShardWriter:
         self.d, self.shard, self.n, self.rows = d, shard, n, []
         (d / f"{shard}.csv").unlink(missing_ok=True)
         self.tmp = {f: d / f"{shard}.{f}.tmp.npy" for f in fields}
-        shape = {"tok": (n, frames, TOKENS, dim), "dct": (n, frames, TOKENS, DCT_DIM), "dct4": (n, frames, TOKENS, DCT_DIM)}
+        shape = {"tok": (n, frames, TOKENS, dim), "dct": (n, frames, TOKENS, DCT_DIM), "dct4": (n, frames, TOKENS, DCT_DIM),
+                 "cls": (n, frames, dim)}
         self.arr = {f: open_memmap(self.tmp[f], mode="w+", dtype=np.float16, shape=shape[f]) for f in self.tmp}
 
     def add(self, metas: list[dict], arrays: dict[str, np.ndarray]) -> None:
@@ -79,6 +83,46 @@ class ShardWriter:
         tmp = self.d / f"{self.shard}.csv.tmp"
         pd.DataFrame(self.rows, columns=META).to_csv(tmp, index=False)
         os.replace(tmp, self.d / f"{self.shard}.csv")
+
+
+def add_cls(d: Path, shard: str, stream, batch_fn, batch: int, max_diff: float = 0.02) -> int:
+    """Write <shard>.cls.npy next to the finished tok / dct / csv of a shard, in the row order of its csv. The patch
+    tokens computed again with the CLS must match the cached ones (mean absolute difference per clip), which proves
+    that clip, row, encoder and precision are the same."""
+    from numpy.lib.format import open_memmap
+
+    meta = pd.read_csv(d / f"{shard}.csv")
+    row = dict(zip(meta["key"], range(len(meta))))
+    tok = np.load(d / f"{shard}.tok.npy", mmap_mode="r")
+    tmp = d / f"{shard}.cls.tmp.npy"
+    arr = open_memmap(tmp, mode="w+", dtype=np.float16, shape=(len(meta), tok.shape[1], tok.shape[-1]))
+    done, buf = set(), []
+
+    def flush():
+        res = batch_fn([v["frames"] for v in buf])
+        for i, v in enumerate(buf):
+            r = row[v["key"]]
+            diff = float(np.abs(tok[r].astype(np.float32) - res["tok"][i]).mean())
+            if not diff <= max_diff:
+                raise RuntimeError(f"{shard}: {v['key']} differs from the cached tokens (mean abs diff {diff:.4f})")
+            if not np.isfinite(res["cls"][i]).all():
+                raise RuntimeError(f"{shard}: NaN or Inf in cls")
+            arr[r] = res["cls"][i]
+            done.add(v["key"])
+        buf.clear()
+
+    for v in stream:
+        buf.append(v)
+        if len(buf) == batch:
+            flush()
+    if buf:
+        flush()
+    if done != set(row):
+        raise RuntimeError(f"{shard}: CLS of {len(done)} videos, the csv lists {len(row)}")
+    arr.flush()
+    del arr
+    os.replace(tmp, d / f"{shard}.cls.npy")
+    return len(done)
 
 
 def cache_set(name: str, out: Path, batch_fn, batch: int = 16, rclone: str = "rclone", streams: int = 1,
@@ -109,11 +153,18 @@ def cache_set(name: str, out: Path, batch_fn, batch: int = 16, rclone: str = "rc
             seen += len(buf)
             buf = []
 
+        def stream():
+            for v in videos(name, shards=[f"shards/{split}/{shard}.tar"], index=index, streams=streams, rclone=rclone,
+                            keep=ids):
+                if keep is None or v["key"] in keys[shard]:  # the stream filters by video_id only
+                    yield v
+
         ids = None if keep is None else set(index.loc[index["key"].isin(keys[shard]), "video_id"].astype(str))
-        for v in videos(name, shards=[f"shards/{split}/{shard}.tar"], index=index, streams=streams, rclone=rclone,
-                        keep=ids):
-            if keep is not None and v["key"] not in keys[shard]:  # the stream filters by video_id only
-                continue
+        if "cls" in fields and shard_done(d, shard, keys[shard], [f for f in fields if f != "cls"]):
+            seen += add_cls(d, shard, stream(), batch_fn, batch)
+            LOG.info("%s/%s CLS added: %d videos, %.1f video/s", name, shard, seen, seen / max(time.time() - t0, 1e-9))
+            continue
+        for v in stream():
             buf.append(v)
             if len(buf) == batch:
                 flush()
@@ -133,8 +184,8 @@ def encoder_batch_fn(encoder, device, precision: str = "fp32", dct4: bool = Fals
     @torch.no_grad()
     def fn(clips):
         x = decode_jpeg_batch(clips, device)
-        tok = encode(encoder, x, precision)
-        out = {"tok": tok.cpu().numpy(), "dct": dct_tokens(x).cpu().numpy()}
+        tok = encode(encoder, x, precision, with_cls=True)
+        out = {"tok": tok[:, :, :TOKENS].cpu().numpy(), "cls": tok[:, :, TOKENS].cpu().numpy(), "dct": dct_tokens(x).cpu().numpy()}
         if dct4:
             out["dct4"] = dct_tokens(x, shift=4).cpu().numpy()
         return out
@@ -148,7 +199,8 @@ def sample_keys(index: pd.DataFrame, n: int) -> set:
     return set(pd.concat([g.head(n // 2) for _, g in idx.groupby("label")])["key"])
 
 
-MIB_PER_VIDEO = {"tok": 16 * 49 * 768 * 2 / 2**20, "dct": 16 * 49 * 126 * 2 / 2**20, "dct4": 16 * 49 * 126 * 2 / 2**20}
+MIB_PER_VIDEO = {"cls": 16 * 768 * 2 / 2**20, "tok": 16 * 49 * 768 * 2 / 2**20,
+                 "dct": 16 * 49 * 126 * 2 / 2**20, "dct4": 16 * 49 * 126 * 2 / 2**20}
 
 
 def home_gib() -> float:
@@ -196,7 +248,7 @@ def main(argv=None) -> None:
         raise RuntimeError(f"{out} holds {old} tokens; cache {a.precision} tokens into another --out")
     (out / "encoder.json").write_text(json.dumps(enc.info | {"precision": a.precision, "commit": git_commit()}, indent=1))
     fn = encoder_batch_fn(enc, device, a.precision, dct4=a.dct4)
-    fields = ("tok", "dct", "dct4") if a.dct4 else ("tok", "dct")
+    fields = ("tok", "dct", "cls", "dct4") if a.dct4 else ("tok", "dct", "cls")
     keep = sample_keys(set_index(a.sample_from, a.rclone), a.sample) if a.sample else None
     for name in sets:
         n = len(keep) if keep is not None else len(set_index(name, a.rclone))
